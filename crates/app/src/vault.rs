@@ -229,8 +229,10 @@ impl LockedApp {
 }
 
 impl eframe::App for LockedApp {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if let Some(job) = &self.job {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(job) = &self.job
+            && !ctx.input(|input| input.viewport().close_requested())
+        {
             let result = match job.try_recv() {
                 Ok(result) => Some(result),
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -247,11 +249,17 @@ impl eframe::App for LockedApp {
             }
         }
         if let Some(app) = &mut self.app {
-            app.update(ctx, frame);
+            app.logic(ctx, frame);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Some(app) = &mut self.app {
+            app.ui(ui, frame);
             return;
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() * 0.2).min(170.0));
                 ui.set_max_width(425.0);
@@ -277,7 +285,7 @@ impl eframe::App for LockedApp {
                             || (can_submit && submit);
                     });
                     if submit {
-                        self.unlock(ctx);
+                        self.unlock(ui.ctx());
                     }
                     if busy {
                         ui.label("Unlocking…");

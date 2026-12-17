@@ -115,7 +115,7 @@ fn run() -> Result<()> {
         use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetupCreateNew};
 
         let backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
-        let mut setup = WgpuSetupCreateNew::default();
+        let mut setup = WgpuSetupCreateNew::without_display_handle();
         setup.instance_descriptor.backends = wgpu::Backends::from_env()
             .map(|requested| requested & backends)
             .filter(|requested| !requested.is_empty())

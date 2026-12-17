@@ -61,7 +61,7 @@ impl ClipboardAgent {
             let mut next_poll = Instant::now();
             let mut next_init = Instant::now();
             loop {
-                if reopen.exists() && std::fs::remove_file(&reopen).is_ok() {
+                if std::fs::remove_file(&reopen).is_ok() {
                     signal(&ui, &ctx, DesktopEvent::Open);
                 }
                 if state.backend.is_none() && Instant::now() >= next_init {

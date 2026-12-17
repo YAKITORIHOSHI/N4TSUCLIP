@@ -111,6 +111,14 @@ enum Preview {
     Image(TextureHandle),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowState {
+    StartingInBackground,
+    Open,
+    InTray,
+    Quitting,
+}
+
 struct View {
     device: Device,
     settings: Settings,
@@ -159,8 +167,7 @@ pub struct App {
     name: String,
     dialog: Option<Dialog>,
     toast: Option<(String, bool, Instant)>,
-    starts_hidden: bool,
-    closing: bool,
+    window_state: WindowState,
     view: View,
     refresh_at: Instant,
 }
@@ -235,8 +242,11 @@ impl App {
             name: view.device.name.clone(),
             dialog: None,
             toast: None,
-            starts_hidden: options.background,
-            closing: false,
+            window_state: if options.background {
+                WindowState::StartingInBackground
+            } else {
+                WindowState::Open
+            },
             view,
             refresh_at: Instant::now(),
         })
@@ -311,8 +321,16 @@ impl App {
     }
 
     fn quit(&mut self, ctx: &egui::Context) {
-        self.closing = true;
+        self.window_state = WindowState::Quitting;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.window_state = WindowState::InTray;
+        // A minimized Windows viewport skips GPU presentation while hidden.
+        #[cfg(target_os = "windows")]
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     fn process_events(&mut self, ctx: &egui::Context) {
@@ -325,13 +343,17 @@ impl App {
                     self.lan.wake_outbox();
                 }
                 DesktopEvent::Open => {
-                    self.starts_hidden = false;
+                    self.window_state = WindowState::Open;
+                    self.refresh_at = Instant::now();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 DesktopEvent::ToggleSync => self.toggle_sync(),
-                DesktopEvent::Quit => self.quit(ctx),
+                DesktopEvent::Quit => {
+                    self.quit(ctx);
+                    return;
+                }
                 DesktopEvent::Lan(event) => self.handle_lan_event(event),
                 #[cfg(target_os = "windows")]
                 DesktopEvent::NetworkProfiles(value) => self.network_profiles = value,
@@ -1575,10 +1597,10 @@ impl App {
         }
     }
 
-    fn window(&mut self, ctx: &egui::Context) {
+    fn window(&mut self, ui: &mut Ui) {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
+            .show_inside(ui, |ui| {
                 let screen = ui.max_rect();
                 let painter = ui.painter();
                 theme::canvas(
@@ -1677,26 +1699,40 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Tray and launcher requests must also run while the viewport is hidden.
+        if self.window_state == WindowState::Quitting {
+            return;
+        }
         self.process_events(ctx);
-        self.refresh();
-        if self.starts_hidden {
-            self.starts_hidden = false;
+        if self.window_state == WindowState::Quitting {
+            return;
+        }
+        if self.window_state == WindowState::StartingInBackground {
             if self.tray.is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hide_to_tray(ctx);
             } else {
+                self.window_state = WindowState::Open;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
-        if !self.closing
-            && self.tray.is_some()
-            && self.view.settings.close_to_tray
-            && ctx.input(|input| input.viewport().close_requested())
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if self.tray.is_some() && self.view.settings.close_to_tray {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_to_tray(ctx);
+            } else {
+                self.window_state = WindowState::Quitting;
+            }
         }
-        self.window(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if self.window_state != WindowState::Open {
+            return;
+        }
+        self.refresh();
+        self.window(ui);
+        let ctx = ui.ctx();
         self.show_dialog(ctx);
         if let Some((message, error, since)) = &self.toast
             && since.elapsed() < Duration::from_secs(5)

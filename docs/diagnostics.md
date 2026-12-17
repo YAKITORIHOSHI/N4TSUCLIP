@@ -18,3 +18,19 @@ For an offline peer, open **Clipboard history → Outbox** to see queued items. 
 The Rust tests cover code comparison, pair rejection, changed keys, retry deduplication, disconnected outbox delivery, messages, copied text, chunked PNGs, and payload limits. The Linux desktop smoke test used separate profiles and X11 clipboard sessions to pair over the host’s LAN address, deliver a message, sync text and a PNG with no echo, and pause automatic sync. The GNOME tray registered a background instance and its LAN listener stayed active with the window hidden. A separate XDG profile verified that Start at login writes a valid desktop entry and removes it when disabled.
 
 The Windows x64 GNU target passed a Clippy check and linked successfully. Physical Wi-Fi-to-Ethernet and native Windows and macOS desktop checks still require those environments.
+
+The Windows x64 build was also tested under Wine with Vulkan. Closing to the tray kept the LAN listener active. Relaunching and the tray Open command restored the window. Tray Quit, the dashboard power button, and window close with Close to tray disabled all released the listener and exited the process.
+
+## Windows installer checks with Wine
+
+Run installer checks in a separate test shell with a temporary Wine prefix and temporary XDG directories. Wine writes Linux shortcuts and menu files to the XDG directories. [Wine menu exporter](https://github.com/wine-mirror/wine/blob/wine-10.0/programs/winemenubuilder/winemenubuilder.c)
+
+```bash
+wine_test_dir=$(mktemp -d)
+export WINEPREFIX="$wine_test_dir/prefix"
+export XDG_CONFIG_HOME="$wine_test_dir/config"
+export XDG_DATA_HOME="$wine_test_dir/data"
+wine msiexec /i LAUNCHER/N4TSUCLIP-Setup-0.1.5-x64.msi
+```
+
+If **All Apps** already shows N4TSUCLIP twice, check for a Wine launcher under `~/.local/share/applications/wine/Programs/`. Confirm that its `Exec` points to the old test prefix, then set `NoDisplay=true` in the file's `[Desktop Entry]` section to hide it.

@@ -396,6 +396,8 @@ mod tray {
         Icon, TrayIcon, TrayIconBuilder,
         menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     };
+    #[cfg(target_os = "windows")]
+    use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
     use super::*;
 
@@ -415,11 +417,27 @@ mod tray {
             let toggle = MenuItem::with_id("sync", sync_label(syncing), true, None);
             let quit = MenuItem::with_id("quit", "Quit", true, None);
             menu.append_items(&[&open, &toggle, &PredefinedMenuItem::separator(), &quit])?;
-            let icon = TrayIconBuilder::new()
+            let builder = TrayIconBuilder::new()
                 .with_tooltip(APP_NAME)
                 .with_menu(Box::new(menu))
-                .with_icon(Icon::from_rgba(icon_pixels(), 64, 64)?)
-                .build()?;
+                .with_icon(Icon::from_rgba(icon_pixels(), 64, 64)?);
+            #[cfg(target_os = "windows")]
+            let builder = {
+                let sender = sender.clone();
+                let ctx = ctx.clone();
+                TrayIconEvent::set_event_handler(Some(move |event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        signal(&sender, &ctx, DesktopEvent::Open);
+                    }
+                }));
+                builder.with_menu_on_left_click(false)
+            };
+            let icon = builder.build()?;
             MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
                 let event = match event.id.0.as_str() {
                     "open" => DesktopEvent::Open,

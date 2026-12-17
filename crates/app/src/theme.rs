@@ -34,7 +34,7 @@ pub fn install(ctx: &egui::Context) {
     fonts.families.insert(bold_family(), strong);
     ctx.set_fonts(fonts);
 
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.global_style()).clone();
     style.spacing.item_spacing = vec2(8.0, 7.0);
     style.spacing.button_padding = vec2(12.0, 7.0);
     style.spacing.interact_size = vec2(32.0, 30.0);
@@ -58,7 +58,7 @@ pub fn install(ctx: &egui::Context) {
     style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, LAVENDER);
     style.visuals.selection.bg_fill = Color32::from_rgb(87, 80, 183);
     style.visuals.selection.stroke = Stroke::new(1.0_f32, INK);
-    ctx.set_style(style);
+    ctx.set_global_style(style);
 }
 
 fn bold_family() -> FontFamily {
