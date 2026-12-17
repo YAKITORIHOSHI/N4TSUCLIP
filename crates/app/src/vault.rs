@@ -259,6 +259,7 @@ impl eframe::App for LockedApp {
             return;
         }
 
+        theme::title_bar(ui);
         egui::CentralPanel::default().show_inside(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() * 0.2).min(170.0));

@@ -37,6 +37,8 @@ bash packaging/windows/build-msi.sh arm64
 
 On Windows, notifications show the N4TSUCLIP icon. Click the notification or **Open N4TSUCLIP** to bring the running app's window forward.
 
+On Windows and Linux, use the N4TSUCLIP title bar to minimize, maximize, restore, or close the window. Drag the title bar to move it, double-click it to maximize or restore it, or drag a window edge to resize. The Close button follows the **Close to tray** setting.
+
 TCP uses port **47473** by default on IPv4 and, when available, IPv6. Local discovery uses IPv4 mDNS and UDP. A durable SQLite outbox retries queued items after a peer becomes reachable.
 
 The **Pair a device** dialog lists this device's usable addresses and listening port. For Tailscale, enter the other device’s `100.x.x.x` address, Tailscale IPv6 address, or MagicDNS name. Use the other device’s routed private address with VPNs such as WireGuard or ZeroTier. [Tailscale addresses](https://tailscale.com/docs/reference/reserved-ip-addresses), [MagicDNS](https://tailscale.com/docs/features/magicdns)

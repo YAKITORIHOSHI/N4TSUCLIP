@@ -16,6 +16,7 @@ pub const CARD: Color32 = Color32::from_rgb(43, 49, 89);
 pub const PANEL: Color32 = Color32::from_rgb(32, 37, 71);
 pub const WELL: Color32 = Color32::from_rgb(27, 32, 64);
 pub const NAV: Color32 = Color32::from_rgb(27, 32, 63);
+pub const CUSTOM_TITLE_BAR: bool = cfg!(any(target_os = "windows", target_os = "linux"));
 
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -107,6 +108,111 @@ pub fn action(ui: &mut Ui, label: &str, primary: bool) -> Response {
             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 132, 239)));
     }
     ui.add(button)
+}
+
+pub fn title_bar(ui: &mut Ui) {
+    use egui::{Align, Layout, PointerButton, Sense, UiBuilder, ViewportCommand, pos2};
+
+    if !CUSTOM_TITLE_BAR {
+        return;
+    }
+    let window = ui.max_rect();
+    let maximized = ui.input(|input| input.viewport().maximized.unwrap_or(false));
+    let spacing = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+    ui.spacing_mut().item_spacing.y = spacing;
+    let controls = Rect::from_min_max(
+        pos2(bar.right() - 116.0, bar.top() + 3.0),
+        bar.right_bottom() - vec2(9.0, 3.0),
+    );
+    let drag = Rect::from_min_max(
+        bar.min + vec2(7.0, 7.0),
+        pos2(controls.left(), bar.bottom()),
+    );
+    let title = ui.interact(drag, ui.id().with("window-drag"), Sense::click_and_drag());
+    if title.double_clicked_by(PointerButton::Primary) {
+        ui.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+    } else if title.drag_started_by(PointerButton::Primary) {
+        ui.send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+    let painter = ui.painter();
+    painter.rect_filled(bar, 0, NAV);
+    painter.hline(bar.x_range(), bar.bottom(), Stroke::new(1.0_f32, LINE));
+    painter.text(
+        bar.left_center() + vec2(24.0, 0.0),
+        Align2::LEFT_CENTER,
+        crate::desktop::APP_NAME,
+        font(12.0, true),
+        LAVENDER,
+    );
+    let mut buttons = ui.new_child(
+        UiBuilder::new()
+            .id_salt("window-controls")
+            .max_rect(controls)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    buttons.spacing_mut().item_spacing.x = 3.0;
+    let maximize = if maximized {
+        (Icon::Restore, "Restore window")
+    } else {
+        (Icon::Maximize, "Maximize window")
+    };
+    for (icon, label, command) in [
+        (Icon::Close, "Close window", ViewportCommand::Close),
+        (
+            maximize.0,
+            maximize.1,
+            ViewportCommand::Maximized(!maximized),
+        ),
+        (
+            Icon::Minimize,
+            "Minimize window",
+            ViewportCommand::Minimized(true),
+        ),
+    ] {
+        if icon_button(&mut buttons, icon, label, 30.0, false).clicked() {
+            ui.send_viewport_cmd(command);
+        }
+    }
+    if !maximized {
+        resize_edges(ui, window);
+    }
+}
+
+fn resize_edges(ui: &mut Ui, window: Rect) {
+    use egui::{
+        CursorIcon::{ResizeHorizontal, ResizeNeSw, ResizeNwSe, ResizeVertical},
+        PointerButton,
+        ResizeDirection::*,
+        Sense, ViewportCommand, pos2,
+    };
+
+    let inner = window.shrink(7.0);
+    let x = [window.left(), inner.left(), inner.right(), window.right()];
+    let y = [window.top(), inner.top(), inner.bottom(), window.bottom()];
+    for (column, row, direction, cursor) in [
+        (1, 0, North, ResizeVertical),
+        (1, 2, South, ResizeVertical),
+        (0, 1, West, ResizeHorizontal),
+        (2, 1, East, ResizeHorizontal),
+        (0, 0, NorthWest, ResizeNwSe),
+        (2, 0, NorthEast, ResizeNeSw),
+        (0, 2, SouthWest, ResizeNeSw),
+        (2, 2, SouthEast, ResizeNwSe),
+    ] {
+        let rect = Rect::from_min_max(pos2(x[column], y[row]), pos2(x[column + 1], y[row + 1]));
+        let response = ui.interact(
+            rect,
+            ui.id().with(("window-resize", direction as u8)),
+            Sense::drag(),
+        );
+        if response.on_hover_cursor(cursor).is_pointer_button_down_on()
+            && ui.input(|input| input.pointer.button_pressed(PointerButton::Primary))
+        {
+            ui.send_viewport_cmd(ViewportCommand::BeginResize(direction));
+        }
+    }
 }
 
 pub fn quiet_action(ui: &mut Ui, label: &str) -> Response {
@@ -206,6 +312,9 @@ pub enum Icon {
     Arrow,
     Copy,
     Close,
+    Minimize,
+    Maximize,
+    Restore,
     Power,
     Lock,
     Search,
@@ -409,6 +518,18 @@ pub fn draw_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: 
         Icon::Close => {
             path(&[(6.0, 6.0), (18.0, 18.0)]);
             path(&[(6.0, 18.0), (18.0, 6.0)]);
+        }
+        Icon::Minimize => path(&[(5.0, 15.0), (19.0, 15.0)]),
+        Icon::Maximize => rect((5.0, 5.0), (19.0, 19.0), 1),
+        Icon::Restore => {
+            rect((4.0, 9.0), (15.0, 20.0), 1);
+            path(&[
+                (9.0, 7.0),
+                (9.0, 4.0),
+                (20.0, 4.0),
+                (20.0, 15.0),
+                (17.0, 15.0),
+            ]);
         }
         Icon::Power => {
             path(&[(12.0, 3.0), (12.0, 11.0)]);

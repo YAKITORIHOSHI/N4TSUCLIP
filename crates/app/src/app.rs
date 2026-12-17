@@ -521,7 +521,9 @@ impl App {
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(theme::strong(APP_NAME, 11.5, LAVENDER));
+                if !theme::CUSTOM_TITLE_BAR {
+                    ui.label(theme::strong(APP_NAME, 11.5, LAVENDER));
+                }
                 ui.label(theme::strong(self.page.label(), 29.0, INK));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1879,6 +1881,7 @@ impl eframe::App for App {
         if self.window_state != WindowState::Open {
             return;
         }
+        theme::title_bar(ui);
         self.refresh();
         self.window(ui);
         self.clipboard.watch_images(

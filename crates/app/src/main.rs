@@ -101,6 +101,7 @@ fn run() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_NAME)
             .with_app_id(APP_ID)
+            .with_decorations(!theme::CUSTOM_TITLE_BAR)
             .with_inner_size([1220.0, 792.0])
             .with_min_inner_size([900.0, 610.0])
             .with_icon(egui::IconData {
