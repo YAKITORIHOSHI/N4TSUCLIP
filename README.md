@@ -6,7 +6,7 @@ N4TSUCLIP is a Rust desktop app for clipboard sync, private conversations, and f
 
 Get the installer and portable executables from [GitHub Releases](https://github.com/YAKITORIHOSHI/N4TSUCLIP/releases). The paths below refer to copies kept in the local `LAUNCHER` folder.
 
-On Windows x64, open `LAUNCHER/N4TSUCLIP-Setup-0.1.5-x64.msi` and select **Install**. After setup finishes, launch **N4TSUCLIP** from Start. The installer sets up the app for the current user. `LAUNCHER/WINDOWS.exe` is the portable Windows release. The Windows app renders through Direct3D 12 or Vulkan and can use software adapters exposed by those runtimes.
+On Windows x64, open `LAUNCHER/N4TSUCLIP-Setup-0.1.6-x64.msi` and select **Install**. After setup finishes, launch **N4TSUCLIP** from Start. The installer sets up the app for the current user. `LAUNCHER/WINDOWS.exe` is the portable Windows release. The Windows app renders through Direct3D 12 or Vulkan and can use software adapters exposed by those runtimes.
 
 Run `./LAUNCHER/UBUNTU` on Linux x64 or `./LAUNCHER/UBUNTU_ARM64` on Linux ARM64. The first launch registers N4TSUCLIP and its icon in the desktop application menu so you can pin it to the dock. Keep the executable at the location you launch it from, or run it again after moving it. The Linux releases use glibc 2.39 and the system's desktop OpenGL libraries.
 
@@ -21,8 +21,8 @@ Build a release executable with `cargo build --release --locked`. Find it at `ta
 Build the Windows x64 installer with `wixl` after placing the Windows release at `LAUNCHER/WINDOWS.exe`.
 
 ```sh
-wixl --ext ui -a x64 -o LAUNCHER/N4TSUCLIP-Setup-0.1.5-x64.msi packaging/windows/installer.wxs
-python3 packaging/windows/check-tab-order.py LAUNCHER/N4TSUCLIP-Setup-0.1.5-x64.msi
+wixl --ext ui -a x64 -o LAUNCHER/N4TSUCLIP-Setup-0.1.6-x64.msi packaging/windows/installer.wxs
+python3 packaging/windows/check-tab-order.py LAUNCHER/N4TSUCLIP-Setup-0.1.6-x64.msi
 ```
 
 ## Connect two devices

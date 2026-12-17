@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="CDB2F9DC-EB9E-4C04-954D-CB1DC25CC9E6"
-           Name="N4TSUCLIP" Manufacturer="N4TSUCLIP" Version="0.1.5" Language="1033"
+  <Product Id="79BAC0FE-3465-4E09-8376-72B4847D3357"
+           Name="N4TSUCLIP" Manufacturer="N4TSUCLIP" Version="0.1.6" Language="1033"
            UpgradeCode="462BF262-A1BD-4743-9CED-2F9A93492423">
     <Package Description="N4TSUCLIP Windows x64 Installer"
              InstallerVersion="500" Compressed="yes" InstallScope="perUser" />

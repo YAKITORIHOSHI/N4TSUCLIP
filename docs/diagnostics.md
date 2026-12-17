@@ -30,7 +30,7 @@ wine_test_dir=$(mktemp -d)
 export WINEPREFIX="$wine_test_dir/prefix"
 export XDG_CONFIG_HOME="$wine_test_dir/config"
 export XDG_DATA_HOME="$wine_test_dir/data"
-wine msiexec /i LAUNCHER/N4TSUCLIP-Setup-0.1.5-x64.msi
+wine msiexec /i LAUNCHER/N4TSUCLIP-Setup-0.1.6-x64.msi
 ```
 
 If **All Apps** already shows N4TSUCLIP twice, check for a Wine launcher under `~/.local/share/applications/wine/Programs/`. Confirm that its `Exec` points to the old test prefix, then set `NoDisplay=true` in the file's `[Desktop Entry]` section to hide it.
