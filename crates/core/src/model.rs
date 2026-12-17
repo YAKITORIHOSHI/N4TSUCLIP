@@ -37,8 +37,8 @@ pub const REACTIONS: &[(&str, &str)] = &[
     ("💯", "Hundred"),
     ("👀", "Eyes"),
     ("✅", "Check mark"),
-    ("🤔", "Thinking"),
-    ("🤯", "Mind blown"),
+    ("😐", "Neutral"),
+    ("😱", "Scared"),
     ("😴", "Sleepy"),
 ];
 
