@@ -20,17 +20,28 @@ pub const NAV: Color32 = Color32::from_rgb(27, 32, 63);
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
-        "Lato".into(),
-        FontData::from_static(include_bytes!("../assets/Lato-Regular.ttf")).into(),
+        "Montserrat".into(),
+        FontData::from_static(include_bytes!(
+            "../../../src/fonts/Montserrat/static/Montserrat-Regular.ttf"
+        ))
+        .into(),
     );
     fonts.font_data.insert(
-        "Lato Bold".into(),
-        FontData::from_static(include_bytes!("../assets/Lato-Bold.ttf")).into(),
+        "Montserrat Bold".into(),
+        FontData::from_static(include_bytes!(
+            "../../../src/fonts/Montserrat/static/Montserrat-Bold.ttf"
+        ))
+        .into(),
     );
-    let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
-    proportional.insert(0, "Lato".into());
-    let mut strong = proportional.clone();
-    strong.insert(0, "Lato Bold".into());
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, "Montserrat".into());
+    }
+    let mut strong = fonts.families[&FontFamily::Proportional].clone();
+    strong.insert(0, "Montserrat Bold".into());
     fonts.families.insert(bold_family(), strong);
     ctx.set_fonts(fonts);
 
@@ -62,7 +73,7 @@ pub fn install(ctx: &egui::Context) {
 }
 
 fn bold_family() -> FontFamily {
-    FontFamily::Name("Lato Bold".into())
+    FontFamily::Name("Montserrat Bold".into())
 }
 
 pub fn font(size: f32, bold: bool) -> FontId {
