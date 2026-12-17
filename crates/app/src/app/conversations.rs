@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, Align, Layout, Rect, TextureHandle, Ui, UiBuilder, vec2};
 use n4tsuclip_core::{
     ConversationContent, ConversationEntry, ConversationSummary, Item, Kind, MAX_TEXT_BYTES, Peer,
-    REACTIONS, Store, TransferState, decode_attachment,
+    REACTIONS, Store, TransferState, decode_attachment, decode_png,
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -47,6 +47,7 @@ pub(super) struct Conversations {
     entries: Vec<ConversationEntry>,
     summaries: Vec<ConversationSummary>,
     thumbnails: BTreeMap<i64, Thumbnail>,
+    reaction_icons: Option<TextureHandle>,
     archive: Option<PathBuf>,
     issue: Option<String>,
     limit: usize,
@@ -254,6 +255,11 @@ impl App {
     }
 
     fn message_log(&mut self, ui: &mut Ui, peer: Uuid, height: f32) {
+        let icons = self.conversations.reaction_icons.get_or_insert_with(|| {
+            let sprite = decode_png(include_bytes!("../../assets/reactions.png"))
+                .expect("embedded reaction icons");
+            image_texture(ui.ctx(), "reaction-icons".into(), sprite)
+        });
         let focused = self.dialog.is_none() && ui.input(|input| input.focused);
         let mut seen = Vec::new();
         let mut action = None;
@@ -408,7 +414,7 @@ impl App {
                                                     action = Some(MessageAction::Cancel(entry.row));
                                                 }
                                             } else if entry.state != TransferState::Cancelled {
-                                                reaction_picker(ui, entry, &mut action);
+                                                reaction_picker(ui, entry, icons, &mut action);
                                             }
                                         });
                                         if let Some(error) = &entry.last_error {
@@ -805,17 +811,26 @@ fn draft_attachment(ui: &mut Ui, attachment: &mut Option<Attachment>, remove_lab
     }
 }
 
-fn reaction_picker(ui: &mut Ui, entry: &ConversationEntry, action: &mut Option<MessageAction>) {
+fn reaction_picker(
+    ui: &mut Ui,
+    entry: &ConversationEntry,
+    icons: &TextureHandle,
+    action: &mut Option<MessageAction>,
+) {
     for (reaction, label) in [
         (entry.my_reaction.as_deref(), "Your reaction"),
         (entry.peer_reaction.as_deref(), "Their reaction"),
     ] {
-        if let Some(reaction) = reaction {
-            ui.label(theme::text(reaction, 15.0, LAVENDER))
-                .on_hover_text(label);
+        if let Some(index) = REACTIONS
+            .iter()
+            .position(|(emoji, _)| Some(*emoji) == reaction)
+        {
+            let name = format!("{label} · {}", REACTIONS[index].1);
+            ui.add(reaction_image(icons, index, 22.0).alt_text(&name))
+                .on_hover_text(name);
         }
     }
-    let button = theme::quiet_action(ui, "React");
+    let button = theme::action(ui, "React", false);
     if button.clicked() {
         ui.data_mut(|data| data.remove::<bool>(button.id));
     }
@@ -825,8 +840,8 @@ fn reaction_picker(ui: &mut Ui, entry: &ConversationEntry, action: &mut Option<M
             let mut expanded =
                 ui.data_mut(|data| data.get_temp::<bool>(button.id).unwrap_or(false));
             ui.horizontal(|ui| {
-                for &(emoji, label) in &REACTIONS[..6] {
-                    reaction_button(ui, entry, emoji, label, action);
+                for index in 0..6 {
+                    reaction_button(ui, entry, icons, index, action);
                 }
                 if ui
                     .small_button("+")
@@ -839,10 +854,10 @@ fn reaction_picker(ui: &mut Ui, entry: &ConversationEntry, action: &mut Option<M
             });
             if expanded {
                 ui.separator();
-                for row in REACTIONS[6..].chunks(6) {
+                for first in (6..REACTIONS.len()).step_by(6) {
                     ui.horizontal(|ui| {
-                        for &(emoji, label) in row {
-                            reaction_button(ui, entry, emoji, label, action);
+                        for index in first..(first + 6).min(REACTIONS.len()) {
+                            reaction_button(ui, entry, icons, index, action);
                         }
                     });
                 }
@@ -853,15 +868,14 @@ fn reaction_picker(ui: &mut Ui, entry: &ConversationEntry, action: &mut Option<M
 fn reaction_button(
     ui: &mut Ui,
     entry: &ConversationEntry,
-    emoji: &'static str,
-    label: &str,
+    icons: &TextureHandle,
+    index: usize,
     action: &mut Option<MessageAction>,
 ) {
+    let (emoji, label) = REACTIONS[index];
     let selected = entry.my_reaction.as_deref() == Some(emoji);
     let response = ui.add(
-        egui::Button::new(theme::text(emoji, 19.0, if selected { AMBER } else { INK }))
-            .min_size(vec2(32.0, 32.0))
-            .selected(selected),
+        egui::Button::image(reaction_image(icons, index, 29.0).alt_text(label)).selected(selected),
     );
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
@@ -870,4 +884,14 @@ fn reaction_button(
         *action = Some(MessageAction::React(entry.row, emoji));
         ui.close();
     }
+}
+
+fn reaction_image(icons: &TextureHandle, index: usize, size: f32) -> egui::Image<'static> {
+    // Centers and sampling area match the 1536 × 1024 original sprite sheet.
+    const COLUMNS: [f32; 6] = [150.0, 396.0, 645.0, 891.0, 1136.0, 1383.0];
+    const ROWS: [f32; 4] = [164.0, 409.0, 644.0, 883.0];
+    const _: () = assert!(REACTIONS.len() == COLUMNS.len() * ROWS.len());
+    let center = egui::pos2(COLUMNS[index % 6] / 1536.0, ROWS[index / 6] / 1024.0);
+    let uv = Rect::from_center_size(center, vec2(230.0 / 1536.0, 230.0 / 1024.0));
+    egui::Image::new((icons.id(), vec2(size, size))).uv(uv)
 }

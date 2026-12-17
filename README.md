@@ -31,9 +31,11 @@ bash packaging/windows/build-msi.sh arm64
 
 1. Launch N4TSUCLIP on both devices. Click **Pair device** and select the nearby device. You can also enter its IP address, its hostname, or a device ID that discovery has already found. Use `IP:port`, `[IPv6]:port`, or `hostname:port` for a custom port.
 2. Compare the full code shown on both screens. Click **Codes match** on both devices.
-3. Open **Conversations** and select the paired device. Type a message, choose **Attach file**, or copy a bitmap to add its preview to the draft. Select **Send** when the draft is ready. Click an image to enlarge it, or right-click it to download or copy it. **React** opens the default emojis and **+** opens more choices.
+3. Open **Conversations** and select the paired device. Type a message, choose **Attach file**, or copy a bitmap to add its preview to the draft. Select **Send** when the draft is ready. Click an image to enlarge it, or right-click it to download or copy it. The **React** button opens the full-color emoji picker and **+** opens more choices.
 4. For automatic sync, turn on **Clipboard sync** and enable **Send my new copies** for the relevant device under **Devices**. On the receiving device, enable sync and select **Apply received copies** if you want incoming clips to replace its system clipboard. To reuse a previously shared clip, open **Clipboard history**, select its source device, and copy the item.
 5. Enable **Start at login** in **Settings** for the per-user background agent. On desktops with a system tray, closing the window can leave the agent running. Reopen it from the tray or launch the app again.
+
+On Windows, notifications show the N4TSUCLIP icon. Click the notification or **Open N4TSUCLIP** to bring the running app's window forward.
 
 TCP uses port **47473** by default on IPv4 and, when available, IPv6. Local discovery uses IPv4 mDNS and UDP. A durable SQLite outbox retries queued items after a peer becomes reachable.
 

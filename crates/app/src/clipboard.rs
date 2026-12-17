@@ -70,7 +70,7 @@ impl ClipboardAgent {
         let mut events = lan.subscribe();
         thread::Builder::new().name("n4tsuclip-clipboard".to_owned()).spawn(move || {
             let mut state = Watcher::new();
-            let notifications = Notifier::new();
+            let notifications = Notifier::new(&ui, &ctx);
             let mut next_poll = Instant::now();
             let mut next_init = Instant::now();
             loop {

@@ -167,7 +167,7 @@ pub fn register_launcher() -> Result<()> {
     write_launcher_file(&launcher, content.as_bytes())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn write_launcher_file(path: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write as _;
 
@@ -281,15 +281,44 @@ mod autostart {
 pub struct Notifier(mpsc::SyncSender<(&'static str, String)>);
 
 impl Notifier {
-    pub fn new() -> Self {
+    pub fn new(_events: &mpsc::Sender<DesktopEvent>, _ctx: &egui::Context) -> Self {
         let (send, receive) = mpsc::sync_channel::<(&'static str, String)>(8);
+        #[cfg(target_os = "windows")]
+        let (events, ctx) = (_events.clone(), _ctx.clone());
         thread::spawn(move || {
+            #[cfg(target_os = "windows")]
+            let icon = match register_notification_icon() {
+                Ok(path) => path,
+                Err(error) => {
+                    eprintln!("N4TSUCLIP notification registration · {error:#}");
+                    return;
+                }
+            };
             for (summary, body) in receive {
-                let mut notification = notify_rust::Notification::new();
-                notification.appname(APP_NAME).summary(summary).body(&body);
-                #[cfg(target_os = "linux")]
-                notification.icon("edit-paste");
-                if let Err(error) = notification.show() {
+                #[cfg(target_os = "windows")]
+                let result = {
+                    let events = events.clone();
+                    let ctx = ctx.clone();
+                    tauri_winrt_notification::Toast::new(APP_ID)
+                        .title(summary)
+                        .text1(&body)
+                        .icon(&icon, tauri_winrt_notification::IconCrop::Square, APP_NAME)
+                        .add_button("Open N4TSUCLIP", "open")
+                        .on_activated(move |_| {
+                            signal(&events, &ctx, DesktopEvent::Open);
+                            Ok(())
+                        })
+                        .show()
+                };
+                #[cfg(not(target_os = "windows"))]
+                let result = {
+                    let mut notification = notify_rust::Notification::new();
+                    notification.appname(APP_NAME).summary(summary).body(&body);
+                    #[cfg(target_os = "linux")]
+                    notification.icon("edit-paste");
+                    notification.show()
+                };
+                if let Err(error) = result {
                     eprintln!("N4TSUCLIP notification · {error}");
                 }
             }
@@ -300,6 +329,24 @@ impl Notifier {
     pub fn show(&self, summary: &'static str, body: String) {
         let _ = self.0.try_send((summary, body));
     }
+}
+
+#[cfg(target_os = "windows")]
+fn register_notification_icon() -> Result<std::path::PathBuf> {
+    let directories = directories::BaseDirs::new().context("Locate local app data")?;
+    let directory = directories.data_local_dir().join(APP_NAME);
+    let ico = directory.join("notification.ico");
+    let png = directory.join("notification.png");
+    write_launcher_file(
+        &ico,
+        include_bytes!("../../../packaging/windows/n4tsuclip.ico"),
+    )?;
+    write_launcher_file(&png, APP_ICON)?;
+    let app_id = windows_registry::CURRENT_USER
+        .create(format!(r"Software\Classes\AppUserModelId\{APP_ID}"))?;
+    app_id.set_string("DisplayName", APP_NAME)?;
+    app_id.set_string("IconUri", ico.to_str().context("Icon path is not Unicode")?)?;
+    Ok(png)
 }
 
 pub fn icon_pixels() -> Vec<u8> {

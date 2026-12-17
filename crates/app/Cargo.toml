@@ -16,7 +16,6 @@ hostname = "0.4"
 image.workspace = true
 machine-uid = "0.6"
 n4tsuclip-core = { path = "../core" }
-notify-rust = "4.19"
 rfd = "0.15.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -27,6 +26,7 @@ zeroize = "1.8"
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 eframe = { version = "0.34.3", default-features = false, features = ["glow", "wayland", "x11"] }
+notify-rust = "4.19"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6.3", features = ["async-secret-service", "tokio", "crypto-rust"] }
@@ -46,5 +46,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPast
 [target.'cfg(target_os = "windows")'.dependencies]
 eframe = { version = "0.34.3", default-features = false, features = ["wgpu_no_default_features"] }
 keyring = { version = "3.6.3", features = ["windows-native"] }
+tauri-winrt-notification = "0.8.1"
 wgpu = { version = "29.0.1", default-features = false, features = ["dx12", "vulkan"] }
+windows-registry = "0.6.1"
 windows-sys = { version = "0.61", features = ["Win32_System_DataExchange", "Win32_System_Threading"] }
