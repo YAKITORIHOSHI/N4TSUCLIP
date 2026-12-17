@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::{
     Endpoint, conversation,
     model::{
-        Check, ConversationEntry, Device, Direction, HistoryEntry, Item, Kind, Peer, Settings,
-        Stats, TransferState, now, valid_name,
+        Check, ConversationEntry, ConversationSummary, Device, Direction, HistoryEntry, Item, Kind,
+        Peer, Settings, Stats, TransferState, now, valid_name,
     },
     storage,
     wire::{Header, noise_builder},
@@ -23,7 +23,7 @@ const OUTBOX_ROWS: usize = 128;
 const OUTBOX_BYTES: usize = 128 * 1024 * 1024;
 const RETAIN_ROWS: usize = 250;
 const RETAIN_BYTES: usize = 160 * 1024 * 1024;
-pub(crate) const RETAIN_CHECKS: usize = 24;
+pub(crate) const RETAIN_CHECKS: usize = 100;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS identity (
@@ -96,6 +96,16 @@ CREATE TABLE IF NOT EXISTS conversations (
     public_key BLOB NOT NULL CHECK (length(public_key) = 32),
     dirty INTEGER NOT NULL DEFAULT 0,
     UNIQUE (peer_id, public_key)
+);
+CREATE TABLE IF NOT EXISTS conversation_status (
+    message_row INTEGER PRIMARY KEY,
+    dispatched INTEGER NOT NULL DEFAULT 0,
+    seen INTEGER NOT NULL DEFAULT 0,
+    my_reaction TEXT,
+    peer_reaction TEXT,
+    revision INTEGER NOT NULL DEFAULT 0,
+    acknowledged_revision INTEGER NOT NULL DEFAULT 0,
+    peer_revision INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS connection_checks (
     target TEXT NOT NULL,
@@ -367,20 +377,31 @@ impl Store {
     }
 
     pub fn queue(&self, id: Uuid, item: &Item) -> Result<i64> {
+        self.queue_items(id, &[item])
+    }
+
+    /// Commit a composer's text and attachments together so a retry cannot duplicate a partial send.
+    pub fn queue_items(&self, id: Uuid, items: &[&Item]) -> Result<i64> {
+        ensure!(!items.is_empty(), "Add a message or attachment first");
         let mut db = self.db()?;
         let tx = db.transaction()?;
         let peer = read_peer_by_id(&tx, id)?.context("Pair a device before sending")?;
         let (rows, bytes) = queue_usage(&tx)?;
         ensure!(
-            rows < OUTBOX_ROWS && bytes + item.data.len() <= OUTBOX_BYTES,
+            items.len() <= OUTBOX_ROWS.saturating_sub(rows)
+                && items.iter().map(|item| item.data.len()).sum::<usize>()
+                    <= OUTBOX_BYTES.saturating_sub(bytes),
             "Outbox is full. Deliver or cancel queued items first."
         );
-        let row = insert_item(
-            &tx,
-            item,
-            Uuid::now_v7(),
-            Entry::Outgoing(&peer, SendMode::Manual),
-        )?;
+        let mut row = 0;
+        for item in items {
+            row = insert_item(
+                &tx,
+                item,
+                Uuid::now_v7(),
+                Entry::Outgoing(&peer, SendMode::Manual),
+            )?;
+        }
         tx.commit()?;
         Ok(row)
     }
@@ -601,7 +622,7 @@ impl Store {
     pub fn history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
         let db = self.db()?;
         let mut query = db.prepare(
-            "SELECT row, direction, kind, preview, peer_name, at, payload_size, state, last_error
+            "SELECT row, direction, kind, preview, peer_name, at, payload_size, state, last_error, peer_id
              FROM activity_payloads WHERE conversation_id='' ORDER BY at DESC, row DESC LIMIT ?1",
         )?;
         Ok(query
@@ -615,6 +636,7 @@ impl Store {
                     },
                     kind: read_kind(row, 2)?,
                     preview: row.get(3)?,
+                    peer: row.get::<_, String>(9)?.parse().ok(),
                     peer_name: row.get(4)?,
                     at: row.get(5)?,
                     size: row.get::<_, i64>(6)? as usize,
@@ -655,6 +677,58 @@ impl Store {
         let db = self.db()?;
         let peer = read_peer_by_id(&db, id)?.context("Device is no longer paired")?;
         conversation::messages(&db, &peer, limit)
+    }
+
+    pub fn conversation_summaries(&self) -> Result<Vec<ConversationSummary>> {
+        let db = self.db()?;
+        conversation::summaries(&db)
+    }
+
+    pub fn mark_seen(&self, rows: &[i64]) -> Result<bool> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let changed = conversation::mark_seen(&tx, rows)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn react(&self, row: i64, emoji: &str) -> Result<()> {
+        let db = self.db()?;
+        conversation::react(&db, row, emoji)
+    }
+
+    pub(crate) fn mark_dispatched(&self, row: i64) -> Result<bool> {
+        let db = self.db()?;
+        conversation::mark_dispatched(&db, row)
+    }
+
+    pub(crate) fn pending_updates(&self, peer: &Peer) -> Result<Vec<conversation::Update>> {
+        let db = self.db()?;
+        conversation::pending_updates(&db, peer)
+    }
+
+    pub(crate) fn acknowledge_updates(
+        &self,
+        peer: &Peer,
+        updates: &[conversation::Update],
+    ) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        conversation::acknowledge_updates(&tx, peer, updates)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn receive_updates(
+        &self,
+        peer: &Peer,
+        updates: &[conversation::Update],
+    ) -> Result<bool> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let changed = conversation::receive_updates(&tx, peer, updates)?;
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn conversation_archive(&self, id: Uuid) -> Result<Option<PathBuf>> {
@@ -709,7 +783,7 @@ pub(crate) fn read_kind(row: &Row<'_>, index: usize) -> rusqlite::Result<Kind> {
 pub(crate) fn read_state(row: &Row<'_>, index: usize) -> rusqlite::Result<TransferState> {
     Ok(match row.get::<_, i64>(index)? {
         1 => TransferState::Queued,
-        2 => TransferState::Sent,
+        2 => TransferState::Delivered,
         3 => TransferState::Cancelled,
         _ => TransferState::Saved,
     })

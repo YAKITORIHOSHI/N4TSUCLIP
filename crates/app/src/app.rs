@@ -85,8 +85,29 @@ impl Filter {
             Self::Text => entry.kind == Kind::Text,
             Self::Image => entry.kind == Kind::Image,
             Self::Message => entry.kind == Kind::Message,
-            Self::Delivered => entry.state == TransferState::Sent,
+            Self::Delivered => entry.state == TransferState::Delivered,
             Self::Queued => entry.state == TransferState::Queued,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HistorySource {
+    All,
+    Local,
+    Peer(Uuid),
+}
+
+impl HistorySource {
+    fn matches(self, entry: &HistoryEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Local => entry.kind.is_clipboard() && entry.direction == Direction::Local,
+            Self::Peer(peer) => {
+                entry.kind.is_clipboard()
+                    && entry.direction == Direction::Incoming
+                    && entry.peer == Some(peer)
+            }
         }
     }
 }
@@ -156,6 +177,7 @@ pub struct App {
     system_hint: Option<String>,
     page: Page,
     filter: Filter,
+    history_source: HistorySource,
     query: String,
     window: Window,
     message: String,
@@ -164,6 +186,7 @@ pub struct App {
     pair_address: String,
     pair_started: Option<Instant>,
     test_address: String,
+    check_page: usize,
     name: String,
     dialog: Option<Dialog>,
     toast: Option<(String, bool, Instant)>,
@@ -231,6 +254,7 @@ impl App {
             system_hint: hint,
             page: Page::Overview,
             filter: Filter::All,
+            history_source: HistorySource::All,
             query: String::new(),
             window: Window::Day,
             message: String::new(),
@@ -239,6 +263,7 @@ impl App {
             pair_address: String::new(),
             pair_started: None,
             test_address: String::new(),
+            check_page: 0,
             name: view.device.name.clone(),
             dialog: None,
             toast: None,
@@ -272,6 +297,7 @@ impl App {
         self.page = page;
         if page == Page::History {
             self.filter = Filter::All;
+            self.history_source = HistorySource::All;
             self.query.clear();
         }
         if page == Page::Conversations {
@@ -327,6 +353,7 @@ impl App {
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.window_state = WindowState::InTray;
+        self.clipboard.watch_images(false);
         // A minimized Windows viewport skips GPU presentation while hidden.
         #[cfg(target_os = "windows")]
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -355,6 +382,34 @@ impl App {
                     return;
                 }
                 DesktopEvent::Lan(event) => self.handle_lan_event(event),
+                DesktopEvent::DraftImage {
+                    peer,
+                    file,
+                    texture,
+                } => {
+                    let peer = peer.or_else(|| {
+                        if self.page == Page::Conversations
+                            && self.window_state == WindowState::Open
+                        {
+                            self.conversations.selected
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(peer) = peer {
+                        self.conversations.stage(peer, file, Some(texture), true);
+                    }
+                }
+                DesktopEvent::DraftFile {
+                    peer,
+                    file,
+                    texture,
+                } => {
+                    self.conversations.stage(peer, file, texture, false);
+                }
+                DesktopEvent::Thumbnail(row, texture) => {
+                    self.conversations.finish_thumbnail(row, texture);
+                }
                 #[cfg(target_os = "windows")]
                 DesktopEvent::NetworkProfiles(value) => self.network_profiles = value,
             }
@@ -385,7 +440,7 @@ impl App {
                 self.conversations.dirty = true;
                 self.toast(format!("{} received from {name}", kind.label()), false);
             }
-            Event::Delivered => self.conversations.dirty = true,
+            Event::Delivered | Event::ConversationChanged => self.conversations.dirty = true,
         }
         self.refresh_at = Instant::now();
     }
@@ -402,6 +457,11 @@ impl App {
                     .any(|peer| Some(peer.device.id) == self.recipient)
                 {
                     self.recipient = view.peers.first().map(|peer| peer.device.id);
+                }
+                if let HistorySource::Peer(id) = self.history_source
+                    && !view.peers.iter().any(|peer| peer.device.id == id)
+                {
+                    self.history_source = HistorySource::All;
                 }
                 self.view = view;
             }
@@ -826,18 +886,56 @@ impl App {
                 Filter::Delivered,
                 Filter::Queued,
             ] {
-                ui.selectable_value(
-                    &mut self.filter,
-                    filter,
-                    theme::strong(filter.label(), 13.0, INK),
-                );
+                if ui
+                    .selectable_value(
+                        &mut self.filter,
+                        filter,
+                        theme::strong(filter.label(), 13.0, INK),
+                    )
+                    .changed()
+                    && matches!(filter, Filter::Message | Filter::Delivered | Filter::Queued)
+                {
+                    self.history_source = HistorySource::All;
+                }
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add_sized(
-                [(ui.available_width() - 122.0).min(410.0), 35.0],
+                [(ui.available_width() * 0.42).min(350.0), 32.0],
                 theme::field(&mut self.query, "Search clipboard history…").char_limit(128),
             );
+            let source = match self.history_source {
+                HistorySource::All => "All sources",
+                HistorySource::Local => "This device",
+                HistorySource::Peer(id) => self
+                    .view
+                    .peers
+                    .iter()
+                    .find(|peer| peer.device.id == id)
+                    .map_or("All sources", |peer| peer.device.name.as_str()),
+            };
+            let mut chosen = self.history_source;
+            egui::ComboBox::from_id_salt("clipboard-source")
+                .selected_text(shorten(source, 22))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut chosen, HistorySource::All, "All sources");
+                    ui.selectable_value(&mut chosen, HistorySource::Local, "This device");
+                    for peer in &self.view.peers {
+                        ui.selectable_value(
+                            &mut chosen,
+                            HistorySource::Peer(peer.device.id),
+                            &peer.device.name,
+                        );
+                    }
+                });
+            if chosen != self.history_source {
+                self.history_source = chosen;
+                if chosen != HistorySource::All
+                    && !matches!(self.filter, Filter::Text | Filter::Image)
+                {
+                    self.filter = Filter::Clips;
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::action(ui, "Retry outbox", false).clicked() {
                     let result = self.store.retry_queued();
@@ -854,6 +952,7 @@ impl App {
             .iter()
             .filter(|entry| {
                 self.filter.matches(entry)
+                    && self.history_source.matches(entry)
                     && (query.is_empty()
                         || entry.preview.to_lowercase().contains(&query)
                         || entry.peer_name.to_lowercase().contains(&query))
@@ -865,7 +964,7 @@ impl App {
                 ui,
                 Icon::History,
                 "No matching items",
-                "New clipboard items and messages appear here.",
+                "Clipboard items shared by your devices appear here.",
             );
         }
         for entry in entries {
@@ -943,8 +1042,11 @@ impl App {
     fn show_item(&mut self, ctx: &egui::Context, entry: &HistoryEntry) {
         let result = self.store.item(entry.row).and_then(|item| {
             if item.kind() == Kind::Image {
-                image_texture(ctx, format!("clipboard-{}", entry.row), item.data())
-                    .map(Preview::Image)
+                Ok(Preview::Image(image_texture(
+                    ctx,
+                    format!("clipboard-{}", entry.row),
+                    decode_png(item.data())?,
+                )))
             } else {
                 Ok(Preview::Text(shorten(
                     std::str::from_utf8(item.data())?,
@@ -1056,6 +1158,10 @@ impl App {
                     ui.checkbox(&mut send, "Send my new copies");
                 }
                 ui.checkbox(&mut apply, "Apply received copies");
+                if theme::quiet_action(ui, "Clipboard history").clicked() {
+                    self.filtered(Filter::Clips);
+                    self.history_source = HistorySource::Peer(peer.device.id);
+                }
                 if send != peer.send_copies || apply != peer.apply_copies {
                     self.report(
                         self.store.set_peer_sync(peer.device.id, send, apply),
@@ -1216,42 +1322,25 @@ impl App {
                 MUTED
             },
         ));
-        if self.view.lan.interfaces.is_empty() {
-            ui.label(theme::text(
-                "No active network adapters found.",
-                13.0,
-                MUTED,
-            ));
-        }
-        let mut copy_address = None;
-        for interface in &self.view.lan.interfaces {
-            theme::card(PANEL, 9).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(theme::strong(&interface.name, 13.0, INK));
-                    ui.label(theme::text(
-                        format!("{}/{}", interface.address, interface.prefix),
-                        13.0,
-                        MUTED,
-                    ));
-                    if interface.virtual_adapter {
-                        ui.label(theme::text("VPN or virtual adapter", 12.0, QUIET));
-                    } else if !interface.preferred {
-                        ui.label(theme::text("Secondary adapter", 12.0, QUIET));
-                    }
-                    if (interface.address.is_ipv4() || self.view.lan.ipv6)
-                        && theme::quiet_action(ui, "Copy address").clicked()
-                    {
-                        copy_address = Some(SocketAddr::new(interface.address, self.lan.port()));
-                    }
-                });
-            });
-        }
-        if let Some(address) = copy_address {
-            self.clipboard_job(Job::CopyText(address.to_string()));
-        }
+        self.adapter_addresses(ui);
         ui.add_space(9.0);
-        theme::title(ui, "Connection checks");
+        const CHECKS_PER_PAGE: usize = 10;
+        let pages = self.view.lan.checks.len().div_ceil(CHECKS_PER_PAGE);
+        self.check_page = self.check_page.min(pages.saturating_sub(1));
+        ui.horizontal_wrapped(|ui| {
+            theme::title(ui, "Connection checks");
+            if pages > 1 {
+                for page in 0..pages {
+                    if ui
+                        .selectable_label(page == self.check_page, (page + 1).to_string())
+                        .on_hover_text(format!("Connection checks page {}", page + 1))
+                        .clicked()
+                    {
+                        self.check_page = page;
+                    }
+                }
+            }
+        });
         if self.view.lan.checks.is_empty() {
             ui.label(theme::text(
                 "Pairing and direct test results will appear here.",
@@ -1259,17 +1348,30 @@ impl App {
                 MUTED,
             ));
         }
-        for check in &self.view.lan.checks {
+        for check in self
+            .view
+            .lan
+            .checks
+            .iter()
+            .skip(self.check_page * CHECKS_PER_PAGE)
+            .take(CHECKS_PER_PAGE)
+        {
             theme::card(PANEL, 9).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(theme::strong(
-                        &check.target,
-                        13.0,
-                        if check.success { GREEN } else { RED },
-                    ));
-                    ui.label(theme::text(&check.message, 12.5, MUTED));
-                    ui.label(theme::text(elapsed(check.at), 11.5, QUIET));
+                ui.horizontal_top(|ui| {
+                    let width = (ui.available_width() - 190.0).max(100.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        ui.label(theme::strong(
+                            &check.target,
+                            13.0,
+                            if check.success { GREEN } else { RED },
+                        ));
+                        ui.label(theme::text(&check.message, 12.5, MUTED));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        ui.label(theme::text(check_timestamp(check.at), 11.5, MUTED).monospace());
+                    });
                 });
             });
         }
@@ -1286,6 +1388,46 @@ impl App {
             13.0,
             MUTED,
         ));
+    }
+
+    fn adapter_addresses(&mut self, ui: &mut Ui) {
+        let mut copy = None;
+        let mut any = false;
+        for interface in self
+            .view
+            .lan
+            .interfaces
+            .iter()
+            .filter(|item| item.address.is_ipv4() || self.view.lan.ipv6)
+        {
+            any = true;
+            let address = SocketAddr::new(interface.address, self.lan.port());
+            ui.push_id((&interface.name, address), |ui| {
+                theme::card(PANEL, 7).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::strong(&interface.name, 12.5, INK));
+                        ui.label(theme::text(address.to_string(), 12.5, MUTED));
+                        if interface.virtual_adapter {
+                            ui.label(theme::text("VPN / virtual", 11.0, QUIET));
+                        }
+                        if theme::quiet_action(ui, "Copy address").clicked() {
+                            copy = Some(address.to_string());
+                        }
+                    });
+                });
+            });
+        }
+        if !any {
+            ui.label(theme::text(
+                "No active network addresses found.",
+                12.5,
+                MUTED,
+            ));
+        }
+        if let Some(address) = copy {
+            self.clipboard_job(Job::CopyText(address));
+        }
     }
 
     fn settings_page(&mut self, ui: &mut Ui) {
@@ -1506,20 +1648,15 @@ impl App {
             });
         });
         egui::ScrollArea::vertical()
-            .max_height(186.0)
+            .id_salt("pair-nearby")
+            .max_height(145.0)
             .show(ui, |ui| self.nearby_list(ui));
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(theme::text(
-                format!("Your address  {}", self.endpoint()),
-                12.5,
-                MUTED,
-            ));
-            if theme::icon_button(ui, Icon::Copy, "Copy this device address", 25.0, false).clicked()
-            {
-                self.clipboard_job(Job::CopyText(self.endpoint()));
-            }
-        });
+        theme::title(ui, "This device’s addresses");
+        egui::ScrollArea::vertical()
+            .id_salt("pair-addresses")
+            .max_height(140.0)
+            .show(ui, |ui| self.adapter_addresses(ui));
         close
     }
 
@@ -1561,9 +1698,14 @@ impl App {
                     ui.add_space(4.0);
                     draw_image_preview(ui, texture);
                     ui.add_space(6.0);
-                    if theme::action(ui, "Copy image", true).clicked() {
-                        self.clipboard_job(Job::CopyAttachmentImage(*row));
-                    }
+                    ui.horizontal(|ui| {
+                        if theme::action(ui, "Copy image", true).clicked() {
+                            self.clipboard_job(Job::CopyAttachmentImage(*row));
+                        }
+                        if theme::action(ui, "Download", false).clicked() {
+                            self.save_attachment(ui.ctx(), *row, name);
+                        }
+                    });
                     close
                 }
                 Dialog::Remove(peer) => {
@@ -1732,6 +1874,9 @@ impl eframe::App for App {
         }
         self.refresh();
         self.window(ui);
+        self.clipboard.watch_images(
+            self.page == Page::Conversations && self.conversations.selected.is_some(),
+        );
         let ctx = ui.ctx();
         self.show_dialog(ctx);
         if let Some((message, error, since)) = &self.toast
@@ -1795,14 +1940,18 @@ fn setting(ui: &mut Ui, label: &str, description: &str, value: &mut bool) -> boo
     .inner
 }
 
-fn image_texture(ctx: &egui::Context, label: String, bytes: &[u8]) -> Result<TextureHandle> {
-    let image = decode_png(bytes)?.thumbnail(960, 760).to_rgba8();
+pub(crate) fn image_texture(
+    ctx: &egui::Context,
+    label: String,
+    image: image::DynamicImage,
+) -> TextureHandle {
+    let image = image.thumbnail(720, 520).to_rgba8();
     let size = [image.width() as usize, image.height() as usize];
-    Ok(ctx.load_texture(
+    ctx.load_texture(
         label,
         egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
         egui::TextureOptions::LINEAR,
-    ))
+    )
 }
 
 fn draw_image_preview(ui: &mut Ui, texture: &TextureHandle) {
@@ -1857,6 +2006,14 @@ fn activity_label(entry: &HistoryEntry) -> String {
         Direction::Incoming => format!("{kind} · From {}", entry.peer_name),
         Direction::Outgoing => format!("{kind} · To {}", entry.peer_name),
     }
+}
+
+fn check_timestamp(at: i64) -> String {
+    let Ok(at) = time::OffsetDateTime::from_unix_timestamp(at) else {
+        return format!("{at} UTC");
+    };
+    let (hour, minute, second) = at.time().as_hms();
+    format!("{} {hour:02}:{minute:02}:{second:02} UTC", at.date())
 }
 
 fn elapsed(at: i64) -> String {

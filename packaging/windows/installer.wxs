@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="79BAC0FE-3465-4E09-8376-72B4847D3357"
-           Name="N4TSUCLIP" Manufacturer="N4TSUCLIP" Version="0.1.6" Language="1033"
+  <Product Id="*"
+           Name="N4TSUCLIP" Manufacturer="N4TSUCLIP" Version="$(var.AppVersion)" Language="1033"
            UpgradeCode="462BF262-A1BD-4743-9CED-2F9A93492423">
-    <Package Description="N4TSUCLIP Windows x64 Installer"
+    <Package Description="N4TSUCLIP Windows Installer"
              InstallerVersion="500" Compressed="yes" InstallScope="perUser" />
     <Media Id="1" Cabinet="n4tsuclip.cab" EmbedCab="yes" />
     <MajorUpgrade DowngradeErrorMessage="A newer version of N4TSUCLIP is already installed." />
@@ -19,7 +19,7 @@
         <Directory Id="UserProgramsDirectory" Name="Programs">
           <Directory Id="ApplicationDirectory" Name="N4TSUCLIP">
             <Component Id="Executable" Guid="9686D0DC-37ED-468A-9935-C2159CE8B64D" Win64="yes">
-              <File Id="N4TSUCLIPExe" Name="N4TSUCLIP.exe" Source="../../LAUNCHER/WINDOWS.exe" />
+              <File Id="N4TSUCLIPExe" Name="N4TSUCLIP.exe" Source="../../LAUNCHER/$(var.Executable)" />
               <RegistryValue Root="HKCU" Key="Software\N4TSUCLIP\Installer" Name="Executable"
                              Type="string" Value="[#N4TSUCLIPExe]" KeyPath="yes" />
               <RemoveFolder Id="RemoveApplicationDirectory" On="uninstall" />

@@ -256,7 +256,7 @@ fn series(history: &[HistoryEntry], window: Window) -> (Vec<u32>, Vec<u32>) {
         let index = index.min(bins - 1);
         if entry.direction == Direction::Incoming {
             received[index] += 1;
-        } else if entry.state == TransferState::Sent {
+        } else if entry.state == TransferState::Delivered {
             sent[index] += 1;
         }
     }

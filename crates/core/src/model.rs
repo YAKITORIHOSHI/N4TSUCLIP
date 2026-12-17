@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use image::{DynamicImage, ImageDecoder, Limits, codecs::png::PngDecoder};
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits, codecs::png::PngDecoder};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -15,6 +15,32 @@ pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 12_000_000;
+pub const REACTIONS: &[(&str, &str)] = &[
+    ("❤", "Love"),
+    ("😆", "Laugh"),
+    ("😮", "Surprised"),
+    ("😢", "Sad"),
+    ("😠", "Angry"),
+    ("👍", "Like"),
+    ("😀", "Happy"),
+    ("😂", "Tears of joy"),
+    ("😉", "Wink"),
+    ("😍", "Heart eyes"),
+    ("😎", "Cool"),
+    ("😅", "Relieved"),
+    ("🙌", "Celebration"),
+    ("👏", "Applause"),
+    ("🙏", "Thanks"),
+    ("🎉", "Party"),
+    ("🔥", "Fire"),
+    ("✨", "Sparkles"),
+    ("💯", "Hundred"),
+    ("👀", "Eyes"),
+    ("✅", "Check mark"),
+    ("🤔", "Thinking"),
+    ("🤯", "Mind blown"),
+    ("😴", "Sleepy"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -165,6 +191,10 @@ impl Item {
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }
+
+    pub fn file_name(&self) -> Option<&str> {
+        (self.kind == Kind::File).then_some(&self.preview)
+    }
 }
 
 pub(crate) fn valid_file_name(name: &str) -> bool {
@@ -179,15 +209,30 @@ pub(crate) fn valid_file_name(name: &str) -> bool {
 
 pub fn decode_png(bytes: &[u8]) -> Result<DynamicImage> {
     ensure!(bytes.len() <= MAX_IMAGE_BYTES, "PNG exceeds 20 MiB");
+    decode_image(PngDecoder::with_limits(Cursor::new(bytes), image_limits())?)
+}
+
+pub fn decode_attachment(bytes: &[u8]) -> Result<DynamicImage> {
+    ensure!(bytes.len() <= MAX_FILE_BYTES, "File exceeds 64 MiB");
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(image_limits());
+    decode_image(reader.into_decoder()?)
+}
+
+fn image_limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(128 * 1024 * 1024);
-    let decoder = PngDecoder::with_limits(Cursor::new(bytes), limits)?;
+    limits
+}
+
+fn decode_image(mut decoder: impl ImageDecoder) -> Result<DynamicImage> {
+    decoder.set_limits(image_limits())?;
     let (width, height) = decoder.dimensions();
     ensure!(
         u64::from(width) * u64::from(height) <= MAX_PIXELS,
-        "PNG exceeds 12 megapixels"
+        "Image exceeds 12 megapixels"
     );
     Ok(DynamicImage::from_decoder(decoder)?)
 }
@@ -243,7 +288,15 @@ pub enum TransferState {
     Saved,
     Queued,
     Sent,
+    Delivered,
+    Seen,
     Cancelled,
+}
+
+impl TransferState {
+    pub fn is_pending(self) -> bool {
+        matches!(self, Self::Queued | Self::Sent)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -252,11 +305,21 @@ pub struct HistoryEntry {
     pub direction: Direction,
     pub kind: Kind,
     pub preview: String,
+    pub peer: Option<Uuid>,
     pub peer_name: String,
     pub at: i64,
     pub size: usize,
     pub state: TransferState,
     pub last_error: Option<String>,
+}
+
+pub struct ConversationSummary {
+    pub peer: Uuid,
+    pub preview: String,
+    pub outgoing: bool,
+    pub at: i64,
+    pub state: TransferState,
+    pub unread: bool,
 }
 
 pub enum ConversationContent {
@@ -271,6 +334,9 @@ pub struct ConversationEntry {
     pub at: i64,
     pub state: TransferState,
     pub last_error: Option<String>,
+    pub seen: bool,
+    pub my_reaction: Option<String>,
+    pub peer_reaction: Option<String>,
 }
 
 #[derive(Clone, Debug)]

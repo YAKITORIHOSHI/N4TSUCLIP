@@ -47,6 +47,7 @@ pub enum Event {
         kind: Kind,
     },
     Delivered,
+    ConversationChanged,
     ServiceError(String),
 }
 
@@ -98,6 +99,7 @@ struct Inner {
     transfers: Semaphore,
     pairing: Arc<Semaphore>,
     wake: Notify,
+    conversation_wake: Notify,
 }
 
 pub struct Lan {
@@ -152,6 +154,7 @@ impl Lan {
             transfers: Semaphore::new(2),
             pairing: Arc::new(Semaphore::new(3)),
             wake: Notify::new(),
+            conversation_wake: Notify::new(),
         });
         runtime.spawn(Arc::clone(&inner).serve(listener));
         if let Some(listener) = ipv6_listener {
@@ -255,6 +258,10 @@ impl Lan {
 
     pub fn wake_outbox(&self) {
         self.inner.wake.notify_one();
+    }
+
+    pub fn wake_conversations(&self) {
+        self.inner.conversation_wake.notify_one();
     }
 
     pub fn pair(&self, addresses: Vec<SocketAddr>, expected: Option<Uuid>) -> Result<()> {
@@ -455,10 +462,22 @@ impl Inner {
     ) -> Result<()> {
         match request {
             Request::Probe => channel.send_control(&Reply::Ready).await,
-            Request::Ping { from, port } => {
+            Request::Ping {
+                from,
+                port,
+                updates,
+            } => {
                 let peer = self.store.authenticate(from, &channel.remote_key)?;
                 self.peer_success(&peer, source, Some(port))?;
-                channel.send_control(&Reply::Ready).await
+                let reply = if let Some(updates) = updates {
+                    if !updates.is_empty() && self.store.receive_updates(&peer, &updates)? {
+                        let _ = self.events.send(Event::ConversationChanged);
+                    }
+                    Reply::Updated
+                } else {
+                    Reply::Ready
+                };
+                channel.send_control(&reply).await
             }
             Request::Transfer { from, port, header } => {
                 let peer = self.store.authenticate(from, &channel.remote_key)?;
@@ -708,9 +727,12 @@ impl Inner {
 
     async fn run_heartbeats(self: Arc<Self>) {
         let mut interval = time::interval(Duration::from_secs(7));
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         loop {
-            interval.tick().await;
-            self.discovery.refresh();
+            tokio::select! {
+                _ = interval.tick() => self.discovery.refresh(),
+                _ = self.conversation_wake.notified() => {}
+            }
             let Ok(peers) = self.store.peers() else {
                 continue;
             };
@@ -721,13 +743,23 @@ impl Inner {
                     checks.spawn(async move {
                         let result = timeout(HANDSHAKE_TIME * 2, async {
                             let (address, mut channel) = inner.dial_peer(&peer, false).await?;
+                            let updates = inner.store.pending_updates(&peer)?;
                             channel
                                 .send_control(&Request::Ping {
                                     from: inner.id,
                                     port: inner.port,
+                                    updates: Some(updates.clone()),
                                 })
                                 .await?;
-                            expect_ready(channel.read_control().await?)?;
+                            match checked_reply(channel.read_control().await?)? {
+                                Reply::Updated => {
+                                    if !updates.is_empty() {
+                                        inner.store.acknowledge_updates(&peer, &updates)?;
+                                    }
+                                }
+                                Reply::Ready => {}
+                                _ => bail!("Device did not acknowledge the heartbeat"),
+                            }
                             inner.peer_success(&peer, address, None)
                         })
                         .await
@@ -817,6 +849,7 @@ impl Inner {
         let Some((header, bytes)) = self.store.outgoing_payload(delivery.row)? else {
             return Ok(());
         };
+        let conversation = header.kind.is_conversation();
         channel
             .send_control(&Request::Transfer {
                 from: self.id,
@@ -829,6 +862,9 @@ impl Inner {
             Reply::SendData => {
                 for chunk in bytes.chunks(CHUNK_SIZE) {
                     channel.send(chunk).await?;
+                }
+                if conversation && self.store.mark_dispatched(delivery.row)? {
+                    let _ = self.events.send(Event::ConversationChanged);
                 }
                 ensure!(
                     matches!(

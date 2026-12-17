@@ -12,15 +12,28 @@ use base64::{
 };
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{ConversationContent, ConversationEntry, Kind, Peer, wire::Header};
+use crate::{
+    ConversationContent, ConversationEntry, ConversationSummary, Kind, Peer, REACTIONS,
+    TransferState, wire::Header,
+};
 
 const ARCHIVE_FORMAT: &[u8] = b"N4TSUCLIP conversation archive v1";
 const ARCHIVE_DIRECTORY: &str = "conversations";
+const UPDATE_BATCH: usize = 24;
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Update {
+    id: Uuid,
+    outgoing: bool,
+    revision: i64,
+    seen: bool,
+    reaction: Option<String>,
+}
 
 struct ConversationKey {
     id: String,
@@ -166,30 +179,215 @@ pub(crate) fn messages(
         return Ok(Vec::new());
     };
     let mut statement = conn.prepare(
-        "SELECT row, id, direction, kind, CASE WHEN kind=3 THEN CAST(payload AS TEXT) END,
-            preview, payload_size, state, last_error
-         FROM activity_payloads WHERE conversation_id=?1 ORDER BY id DESC, row DESC LIMIT ?2",
+        "SELECT a.row, a.id, a.direction, a.kind, CASE WHEN a.kind=3 THEN CAST(a.payload AS TEXT) END,
+            a.preview, a.payload_size, a.state, a.last_error,
+            coalesce(s.dispatched, 0), coalesce(s.seen, 0), s.my_reaction, s.peer_reaction
+         FROM activity_payloads a LEFT JOIN conversation_status s ON s.message_row=a.row
+         WHERE a.conversation_id=?1 ORDER BY a.id DESC, a.row DESC LIMIT ?2",
     )?;
     let mut entries = Vec::new();
     let mut rows = statement.query(params![id, limit as i64])?;
     while let Some(row) = rows.next()? {
-        let id: Uuid = crate::store::parse(row, 1)?;
-        let seconds = id
-            .get_timestamp()
-            .context("Invalid conversation timestamp")?
-            .to_unix()
-            .0;
+        let outgoing = row.get::<_, u8>(2)? == 2;
+        let seen = row.get(10)?;
         entries.push(ConversationEntry {
             row: row.get(0)?,
-            outgoing: row.get::<_, u8>(2)? == 2,
+            outgoing,
             content: content(row)?,
-            at: seconds as i64,
-            state: crate::store::read_state(row, 7)?,
+            at: message_time(crate::store::parse(row, 1)?)?,
+            state: delivery_state(
+                crate::store::read_state(row, 7)?,
+                row.get(9)?,
+                outgoing && seen,
+            ),
             last_error: row.get(8)?,
+            seen,
+            my_reaction: row.get(11)?,
+            peer_reaction: row.get(12)?,
         });
     }
     entries.reverse();
     Ok(entries)
+}
+
+fn message_time(id: Uuid) -> Result<i64> {
+    Ok(id
+        .get_timestamp()
+        .context("Invalid conversation timestamp")?
+        .to_unix()
+        .0 as i64)
+}
+
+fn delivery_state(state: TransferState, dispatched: bool, seen: bool) -> TransferState {
+    match state {
+        TransferState::Queued if dispatched => TransferState::Sent,
+        TransferState::Delivered if seen => TransferState::Seen,
+        _ => state,
+    }
+}
+
+pub(crate) fn summaries(conn: &Connection) -> Result<Vec<ConversationSummary>> {
+    let mut statement = conn.prepare(
+        "SELECT c.peer_id, a.id, a.direction, a.kind, a.preview, a.state,
+            coalesce(s.dispatched, 0), coalesce(s.seen, 0),
+            EXISTS (SELECT 1 FROM activity other LEFT JOIN conversation_status status
+                ON status.message_row=other.row WHERE other.conversation_id=c.id
+                AND other.direction=1 AND coalesce(status.seen, 0)=0)
+         FROM conversations c JOIN peers p ON p.id=c.peer_id AND p.public_key=c.public_key
+         JOIN activity a ON a.row=(SELECT row FROM activity WHERE conversation_id=c.id
+             ORDER BY id DESC, row DESC LIMIT 1)
+         LEFT JOIN conversation_status s ON s.message_row=a.row",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut summaries = Vec::new();
+    while let Some(row) = rows.next()? {
+        let outgoing = row.get::<_, u8>(2)? == 2;
+        let preview: String = row.get(4)?;
+        summaries.push(ConversationSummary {
+            peer: crate::store::parse(row, 0)?,
+            at: message_time(crate::store::parse(row, 1)?)?,
+            outgoing,
+            preview: if crate::store::read_kind(row, 3)? == Kind::File {
+                format!("Attachment · {preview}")
+            } else {
+                preview
+            },
+            state: delivery_state(
+                crate::store::read_state(row, 5)?,
+                row.get(6)?,
+                outgoing && row.get::<_, bool>(7)?,
+            ),
+            unread: row.get(8)?,
+        });
+    }
+    Ok(summaries)
+}
+
+pub(crate) fn mark_dispatched(conn: &Connection, row: i64) -> Result<bool> {
+    Ok(conn.execute(
+        "INSERT INTO conversation_status (message_row, dispatched) VALUES (?1, 1)
+         ON CONFLICT(message_row) DO UPDATE SET dispatched=1 WHERE dispatched=0",
+        [row],
+    )? != 0)
+}
+
+pub(crate) fn mark_seen(conn: &Connection, rows: &[i64]) -> Result<bool> {
+    let mut statement = conn.prepare(
+        "INSERT INTO conversation_status (message_row, seen, revision)
+         SELECT a.row, 1, 1 FROM activity a JOIN conversations c ON c.id=a.conversation_id
+         JOIN peers p ON p.id=c.peer_id AND p.public_key=c.public_key
+         WHERE a.row=?1 AND a.direction=1
+         ON CONFLICT(message_row) DO UPDATE SET seen=1, revision=revision+1 WHERE seen=0",
+    )?;
+    let mut changed = false;
+    for row in rows {
+        changed |= statement.execute([row])? != 0;
+    }
+    Ok(changed)
+}
+
+fn valid_reaction(emoji: &str) -> bool {
+    REACTIONS.iter().any(|(symbol, _)| *symbol == emoji)
+}
+
+pub(crate) fn react(conn: &Connection, row: i64, emoji: &str) -> Result<()> {
+    ensure!(valid_reaction(emoji), "Invalid reaction");
+    let changed = conn.execute(
+        "INSERT INTO conversation_status (message_row, my_reaction, revision)
+         SELECT a.row, ?2, 1 FROM activity a JOIN conversations c ON c.id=a.conversation_id
+         JOIN peers p ON p.id=c.peer_id AND p.public_key=c.public_key
+         WHERE a.row=?1 AND a.state IN (0, 2)
+         ON CONFLICT(message_row) DO UPDATE SET
+             my_reaction=CASE WHEN my_reaction=?2 THEN NULL ELSE ?2 END, revision=revision+1",
+        params![row, emoji],
+    )?;
+    ensure!(changed != 0, "Message is unavailable for reactions");
+    Ok(())
+}
+
+pub(crate) fn pending_updates(conn: &Connection, peer: &Peer) -> Result<Vec<Update>> {
+    let Some(id) = thread_id(conn, peer)? else {
+        return Ok(Vec::new());
+    };
+    let mut statement = conn.prepare(
+        "SELECT a.id, a.direction, s.seen, s.my_reaction, s.revision
+         FROM activity a JOIN conversation_status s ON s.message_row=a.row
+         WHERE a.conversation_id=?1 AND s.revision>s.acknowledged_revision
+         ORDER BY a.row LIMIT ?2",
+    )?;
+    Ok(statement
+        .query_map(params![id, UPDATE_BATCH as i64], |row| {
+            let outgoing = row.get::<_, u8>(1)? == 2;
+            Ok(Update {
+                id: crate::store::parse(row, 0)?,
+                outgoing,
+                seen: !outgoing && row.get::<_, bool>(2)?,
+                reaction: row.get(3)?,
+                revision: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn acknowledge_updates(
+    conn: &Connection,
+    peer: &Peer,
+    updates: &[Update],
+) -> Result<()> {
+    let Some(id) = thread_id(conn, peer)? else {
+        return Ok(());
+    };
+    let mut statement = conn.prepare(
+        "UPDATE conversation_status SET acknowledged_revision=max(acknowledged_revision, ?4)
+         WHERE message_row=(SELECT row FROM activity WHERE conversation_id=?1 AND id=?2 AND direction=?3)",
+    )?;
+    for update in updates {
+        statement.execute(params![
+            id,
+            update.id.to_string(),
+            if update.outgoing { 2 } else { 1 },
+            update.revision
+        ])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn receive_updates(conn: &Connection, peer: &Peer, updates: &[Update]) -> Result<bool> {
+    ensure!(
+        updates.len() <= UPDATE_BATCH,
+        "Too many conversation updates"
+    );
+    let Some(id) = thread_id(conn, peer)? else {
+        return Ok(false);
+    };
+    let mut statement = conn.prepare(
+        "INSERT INTO conversation_status (message_row, seen, peer_reaction, peer_revision)
+         SELECT a.row, ?4, ?5, ?6 FROM activity a JOIN conversations c ON c.id=a.conversation_id
+         JOIN peers p ON p.id=c.peer_id AND p.public_key=c.public_key
+         WHERE a.conversation_id=?1 AND a.id=?2 AND a.direction=?3
+         ON CONFLICT(message_row) DO UPDATE SET seen=max(seen, excluded.seen),
+             peer_reaction=excluded.peer_reaction, peer_revision=excluded.peer_revision
+         WHERE peer_revision<excluded.peer_revision",
+    )?;
+    let mut changed = false;
+    for update in updates {
+        ensure!(
+            update.id.get_version_num() == 7
+                && update.revision > 0
+                && (!update.seen || !update.outgoing)
+                && update.reaction.as_deref().is_none_or(valid_reaction),
+            "Invalid conversation update"
+        );
+        changed |= statement.execute(params![
+            id,
+            update.id.to_string(),
+            if update.outgoing { 1 } else { 2 },
+            update.seen,
+            update.reaction,
+            update.revision,
+        ])? != 0;
+    }
+    Ok(changed)
 }
 
 #[derive(Serialize)]

@@ -101,6 +101,7 @@ fn matches_codes_and_delivers_message_and_chunked_png_after_reconnect() -> Resul
             .all(|entry| entry.direction == Direction::Incoming)
     );
     assert_eq!(history[0].kind, Kind::Image);
+    assert_eq!(history[0].peer, Some(sender.device()?.id));
     assert_eq!(receiver.item(history[0].row)?.data(), bytes);
     assert_eq!(history[1].preview, "Copied text from Studio");
     assert_eq!(history[2].preview, "The LAN is up.");
@@ -108,7 +109,7 @@ fn matches_codes_and_delivers_message_and_chunked_png_after_reconnect() -> Resul
         sender
             .history(10)?
             .iter()
-            .all(|entry| entry.state == TransferState::Sent)
+            .all(|entry| entry.state == TransferState::Delivered)
     );
     Ok(())
 }
@@ -408,5 +409,58 @@ fn paired_devices_resume_binary_transfers_and_write_the_same_encrypted_conversat
         "The recreated archive differs"
     );
     assert_eq!(receiver.conversation(sender_id, 20)?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn seen_and_reactions_sync_after_a_receiver_restarts() -> Result<()> {
+    let a = tempdir()?;
+    let b = tempdir()?;
+    let (sender, first) = start(a.path(), "Sender", 0)?;
+    let (receiver, second) = start(b.path(), "Receiver", 0)?;
+    let sender_id = sender.device()?.id;
+    let receiver_id = receiver.device()?.id;
+    let receiver_port = second.port();
+    confirm_pair(&first, &second)?;
+    eventually(|| Ok(sender.peers()?.len() == 1 && receiver.peers()?.len() == 1))?;
+
+    let row = sender.queue(receiver_id, &Item::text(Kind::Chat, "Read this")?)?;
+    first.wake_outbox();
+    eventually(|| Ok(sender.conversation(receiver_id, 1)?[0].state == TransferState::Delivered))?;
+    drop(second);
+    let received = receiver.conversation(sender_id, 1)?.remove(0);
+    assert!(!received.seen);
+    assert!(receiver.conversation_summaries()?[0].unread);
+    assert!(receiver.mark_seen(&[received.row])?);
+    assert!(!receiver.mark_seen(&[received.row])?);
+    assert!(!receiver.conversation_summaries()?[0].unread);
+    receiver.react(received.row, "🎉")?;
+    drop(receiver);
+
+    let (receiver, second) = start(b.path(), "Receiver", receiver_port)?;
+    second.wake_conversations();
+    eventually(|| {
+        let entry = sender.conversation(receiver_id, 1)?.remove(0);
+        Ok(entry.state == TransferState::Seen && entry.peer_reaction.as_deref() == Some("🎉"))
+    })?;
+    sender.react(row, "👍")?;
+    first.wake_conversations();
+    eventually(|| {
+        Ok(receiver.conversation(sender_id, 1)?[0]
+            .peer_reaction
+            .as_deref()
+            == Some("👍"))
+    })?;
+    receiver.react(received.row, "🎉")?;
+    second.wake_conversations();
+    eventually(|| {
+        Ok(sender.conversation(receiver_id, 1)?[0]
+            .peer_reaction
+            .is_none())
+    })?;
+    assert_eq!(
+        sender.conversation_summaries()?[0].state,
+        TransferState::Seen
+    );
     Ok(())
 }

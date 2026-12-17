@@ -6,9 +6,11 @@ N4TSUCLIP is a Rust desktop app for clipboard sync, private conversations, and f
 
 Get the installer and portable executables from [GitHub Releases](https://github.com/YAKITORIHOSHI/N4TSUCLIP/releases). The paths below refer to copies kept in the local `LAUNCHER` folder.
 
-On Windows x64, open `LAUNCHER/N4TSUCLIP-Setup-0.1.6-x64.msi` and select **Install**. After setup finishes, launch **N4TSUCLIP** from Start. The installer sets up the app for the current user. `LAUNCHER/WINDOWS.exe` is the portable Windows release. The Windows app renders through Direct3D 12 or Vulkan and can use software adapters exposed by those runtimes.
+On Windows 10 or 11 x64, run `N4TSUCLIP-Setup-0.1.7-x64.msi`. On Windows 11 ARM64, run `N4TSUCLIP-Setup-0.1.7-arm64.msi`. Select **Install**, then open **N4TSUCLIP** from Start. The installer sets up the app for the current user. `WINDOWS.exe` and `WINDOWS_ARM64.exe` are the portable alternatives for the respective architectures. The Windows app renders through Direct3D 12 or Vulkan and can use software adapters exposed by those runtimes.
 
-Run `./LAUNCHER/UBUNTU` on Linux x64 or `./LAUNCHER/UBUNTU_ARM64` on Linux ARM64. The first launch registers N4TSUCLIP and its icon in the desktop application menu so you can pin it to the dock. Keep the executable at the location you launch it from, or run it again after moving it. The Linux releases use glibc 2.39 and the system's desktop OpenGL libraries.
+Windows builds are currently unsigned. SmartScreen may show an unknown-publisher or reputation warning. The release includes `SHA256SUMS` for checking downloaded files with `Get-FileHash`. [Microsoft’s SmartScreen guidance](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
+
+Use `UBUNTU` on x64 for Linux Mint, Fedora, or Ubuntu 24.04 and 26.04 LTS. Use `UBUNTU_ARM64` on Ubuntu 24.04 LTS ARM64. Mark the downloaded file executable with `chmod +x` before launching it. The x64 release uses a glibc 2.35 baseline and the ARM64 release uses 2.39. Both use the system's desktop OpenGL libraries. The first launch registers the app in the desktop application menu. Keep the executable at its launch location or run it again after moving it.
 
 To build from source, install Rust 1.92 or newer, Perl, and a native C toolchain for the bundled SQLCipher and OpenSSL build. Use the Visual Studio C++ Build Tools and a native Perl on Windows, the Xcode Command Line Tools on macOS, or a C compiler and a desktop OpenGL stack on Linux.
 
@@ -18,24 +20,26 @@ cargo run --locked
 
 Build a release executable with `cargo build --release --locked`. Find it at `target/release/n4tsuclip` on Linux and macOS or `target/release/n4tsuclip.exe` on Windows. Run `./scripts/bundle-macos.sh` on macOS to build `dist/N4TSUCLIP.app` with the local network and Bonjour permission descriptions.
 
-Build the Windows x64 installer with `wixl` after placing the Windows release at `LAUNCHER/WINDOWS.exe`.
+Build the Windows installers with `wixl` 0.106 and `msitools` after placing the native Windows executables at `LAUNCHER/WINDOWS.exe` and `LAUNCHER/WINDOWS_ARM64.exe`.
 
 ```sh
-wixl --ext ui -a x64 -o LAUNCHER/N4TSUCLIP-Setup-0.1.6-x64.msi packaging/windows/installer.wxs
-python3 packaging/windows/check-tab-order.py LAUNCHER/N4TSUCLIP-Setup-0.1.6-x64.msi
+bash packaging/windows/build-msi.sh x64
+bash packaging/windows/build-msi.sh arm64
 ```
 
 ## Connect two devices
 
 1. Launch N4TSUCLIP on both devices. Click **Pair device** and select the nearby device. You can also enter its IP address, its hostname, or a device ID that discovery has already found. Use `IP:port`, `[IPv6]:port`, or `hostname:port` for a custom port.
 2. Compare the full code shown on both screens. Click **Codes match** on both devices.
-3. Open **Conversations** and select the paired device. Send a message or choose **Attach file**. To share a screenshot or another copied bitmap, copy the image and choose **Send clipboard image**. Both devices can use **View image** on the resulting PNG and **Copy image** to put it back on the clipboard. Use **Save as** to save an attachment.
-4. For automatic sync, turn on **Clipboard sync** and enable **Send my new copies** for the relevant device under **Devices**. On the receiving device, enable sync and select **Apply received copies** if you want incoming clips to replace its system clipboard.
+3. Open **Conversations** and select the paired device. Type a message, choose **Attach file**, or copy a bitmap to add its preview to the draft. Select **Send** when the draft is ready. Click an image to enlarge it, or right-click it to download or copy it. **React** opens the default emojis and **+** opens more choices.
+4. For automatic sync, turn on **Clipboard sync** and enable **Send my new copies** for the relevant device under **Devices**. On the receiving device, enable sync and select **Apply received copies** if you want incoming clips to replace its system clipboard. To reuse a previously shared clip, open **Clipboard history**, select its source device, and copy the item.
 5. Enable **Start at login** in **Settings** for the per-user background agent. On desktops with a system tray, closing the window can leave the agent running. Reopen it from the tray or launch the app again.
 
 TCP uses port **47473** by default on IPv4 and, when available, IPv6. Local discovery uses IPv4 mDNS and UDP. A durable SQLite outbox retries queued items after a peer becomes reachable.
 
-For Tailscale, enter the other device’s `100.x.x.x` address, Tailscale IPv6 address, or MagicDNS name in **Pair device**. Use the other device’s routed private address with VPNs such as WireGuard or ZeroTier. **LAN diagnostics → Network adapters** lists addresses to copy. [Tailscale addresses](https://tailscale.com/docs/reference/reserved-ip-addresses), [MagicDNS](https://tailscale.com/docs/features/magicdns)
+The **Pair a device** dialog lists this device's usable addresses and listening port. For Tailscale, enter the other device’s `100.x.x.x` address, Tailscale IPv6 address, or MagicDNS name. Use the other device’s routed private address with VPNs such as WireGuard or ZeroTier. [Tailscale addresses](https://tailscale.com/docs/reference/reserved-ip-addresses), [MagicDNS](https://tailscale.com/docs/features/magicdns)
+
+In Conversations, **Sent** means the payload left your device and is awaiting acknowledgment. **Delivered** means the recipient’s app saved it. **Seen** means it appeared in their focused conversation. Both devices need 0.1.7 or later to exchange reactions and seen receipts.
 
 ## Share new copies with every paired device
 

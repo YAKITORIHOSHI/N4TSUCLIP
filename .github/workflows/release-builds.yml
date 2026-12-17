@@ -1,0 +1,112 @@
+name: Release builds
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            download: UBUNTU
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            download: UBUNTU_ARM64
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            download: WINDOWS.exe
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            download: WINDOWS_ARM64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: Add-Content $env:GITHUB_ENV 'RUSTFLAGS=-C target-feature=+crt-static'
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: cargo test --release --workspace --locked --target ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: cp target/${{ matrix.target }}/release/n4tsuclip ${{ matrix.download }}
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: Copy-Item target/${{ matrix.target }}/release/n4tsuclip.exe ${{ matrix.download }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.download }}
+          path: ${{ matrix.download }}
+          if-no-files-found: error
+
+  installers:
+    needs: desktop
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: WINDOWS*.exe
+          merge-multiple: true
+          path: LAUNCHER
+      - run: apt-get update && apt-get install -y --no-install-recommends wixl msitools python3
+      - shell: bash
+        run: |
+          bash packaging/windows/build-msi.sh x64
+          bash packaging/windows/build-msi.sh arm64
+          for arch in x64 arm64; do
+            mkdir -p "extracted/$arch"
+            msiextract -C "extracted/$arch" LAUNCHER/*-"$arch".msi
+          done
+          cmp LAUNCHER/WINDOWS.exe "$(find extracted/x64 -name N4TSUCLIP.exe)"
+          cmp LAUNCHER/WINDOWS_ARM64.exe "$(find extracted/arm64 -name N4TSUCLIP.exe)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WINDOWS-installers
+          path: LAUNCHER/*.msi
+          if-no-files-found: error
+
+  verify-install:
+    needs: installers
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            arch: x64
+            download: WINDOWS.exe
+          - os: windows-11-arm
+            arch: arm64
+            download: WINDOWS_ARM64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: WINDOWS*
+          merge-multiple: true
+      - shell: pwsh
+        run: |
+          $msi = (Get-ChildItem *-${{ matrix.arch }}.msi).FullName
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs/N4TSUCLIP/N4TSUCLIP.exe'
+          $result = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw "MSI install failed with exit code $($result.ExitCode)" }
+          try {
+            if ((Get-FileHash $exe).Hash -ne (Get-FileHash '${{ matrix.download }}').Hash) {
+              throw 'Installed executable does not match the portable build.'
+            }
+            $result = Start-Process $exe -ArgumentList '--help' -Wait -PassThru
+            if ($result.ExitCode -ne 0) { throw "Installed executable failed with exit code $($result.ExitCode)" }
+          } finally {
+            $result = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /norestart" -Wait -PassThru
+            if ($result.ExitCode -ne 0 -or (Test-Path $exe)) { throw 'MSI uninstall failed.' }
+          }

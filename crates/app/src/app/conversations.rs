@@ -7,9 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use eframe::egui::{self, Align, Layout, Ui};
+use eframe::egui::{self, Align, Layout, Rect, TextureHandle, Ui, UiBuilder, vec2};
 use n4tsuclip_core::{
-    ConversationContent, ConversationEntry, Item, Kind, MAX_TEXT_BYTES, Peer, Store, TransferState,
+    ConversationContent, ConversationEntry, ConversationSummary, Item, Kind, MAX_TEXT_BYTES, Peer,
+    REACTIONS, Store, TransferState, decode_attachment,
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -17,16 +18,35 @@ use uuid::Uuid;
 use super::{App, Dialog, Job, desktop, elapsed, format_bytes, image_texture, theme};
 use crate::{
     desktop::DesktopEvent,
-    theme::{AMBER, CARD, GREEN, INK, LAVENDER, MUTED, QUIET, RED, WELL},
+    theme::{ACCENT, AMBER, CARD, GREEN, INK, Icon, LAVENDER, MUTED, PANEL, QUIET, RED, WELL},
 };
 
 const PAGE_SIZE: usize = 60;
 
 #[derive(Default)]
+struct Draft {
+    text: String,
+    image: Option<Attachment>,
+    file: Option<Attachment>,
+}
+
+struct Attachment {
+    file: Item,
+    texture: Option<TextureHandle>,
+}
+
+enum Thumbnail {
+    Loading,
+    Ready(Option<TextureHandle>),
+}
+
+#[derive(Default)]
 pub(super) struct Conversations {
-    selected: Option<Uuid>,
-    drafts: BTreeMap<Uuid, String>,
+    pub(super) selected: Option<Uuid>,
+    drafts: BTreeMap<Uuid, Draft>,
     entries: Vec<ConversationEntry>,
+    summaries: Vec<ConversationSummary>,
+    thumbnails: BTreeMap<i64, Thumbnail>,
     archive: Option<PathBuf>,
     issue: Option<String>,
     limit: usize,
@@ -40,6 +60,8 @@ impl Conversations {
             self.selected = peer;
             self.archive = None;
             self.entries.clear();
+            self.thumbnails
+                .retain(|_, value| matches!(value, Thumbnail::Loading));
             self.limit = PAGE_SIZE;
             self.has_earlier = false;
             self.issue = None;
@@ -47,7 +69,32 @@ impl Conversations {
         }
     }
 
+    pub(super) fn stage(
+        &mut self,
+        peer: Uuid,
+        file: Item,
+        texture: Option<TextureHandle>,
+        clipboard: bool,
+    ) {
+        let draft = self.drafts.entry(peer).or_default();
+        let slot = if clipboard {
+            &mut draft.image
+        } else {
+            &mut draft.file
+        };
+        *slot = Some(Attachment { file, texture });
+    }
+
+    pub(super) fn finish_thumbnail(&mut self, row: i64, texture: Option<TextureHandle>) {
+        self.thumbnails.remove(&row);
+        if self.entries.iter().any(|entry| entry.row == row) {
+            self.thumbnails.insert(row, Thumbnail::Ready(texture));
+        }
+    }
+
     pub(super) fn refresh(&mut self, store: &Store, peers: &[Peer]) {
+        self.drafts
+            .retain(|id, _| peers.iter().any(|peer| peer.device.id == *id));
         if !peers
             .iter()
             .any(|peer| Some(peer.device.id) == self.selected)
@@ -57,10 +104,7 @@ impl Conversations {
         let Some(peer) = self.selected else { return };
         if !self.dirty
             && self.issue.is_none()
-            && !self
-                .entries
-                .iter()
-                .any(|entry| entry.state == TransferState::Queued)
+            && !self.entries.iter().any(|entry| entry.state.is_pending())
         {
             if self.archive.is_none() && !self.entries.is_empty() {
                 self.archive = store.conversation_archive(peer).ok().flatten();
@@ -68,13 +112,17 @@ impl Conversations {
             return;
         }
         self.dirty = false;
-        match store.conversation(peer, self.limit + 1) {
-            Ok(mut entries) => {
+        match store
+            .conversation(peer, self.limit + 1)
+            .and_then(|entries| Ok((entries, store.conversation_summaries()?)))
+        {
+            Ok((mut entries, summaries)) => {
                 self.has_earlier = entries.len() > self.limit;
                 if self.has_earlier {
                     entries.remove(0);
                 }
                 self.entries = entries;
+                self.summaries = summaries;
                 self.archive = store.conversation_archive(peer).ok().flatten();
                 self.issue = None;
             }
@@ -101,38 +149,54 @@ impl App {
         }
 
         let width = ui.available_width();
-        let sidebar = (width * 0.24).clamp(173.0, 240.0);
+        let sidebar = (width * 0.26).clamp(194.0, 286.0);
         let chat_width = width - sidebar - ui.spacing().item_spacing.x - 28.0;
+        let panel_height = (height - 28.0).max(310.0);
         ui.horizontal_top(|ui| {
-            theme::card(CARD, 12).show(ui, |ui| {
+            let mut selected = self.conversations.selected;
+            theme::card(PANEL, 10).show(ui, |ui| {
                 ui.vertical(|ui| {
-                    ui.set_width(sidebar - 24.0);
+                    ui.set_width(sidebar - 20.0);
+                    ui.set_height(panel_height + 8.0);
                     theme::title(ui, "Paired devices");
                     egui::ScrollArea::vertical()
                         .id_salt("conversation-peers")
-                        .max_height((height - 60.0).max(120.0))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            for device in &self.view.peers {
+                            let mut peers = self
+                                .view
+                                .peers
+                                .iter()
+                                .map(|peer| {
+                                    let summary = self
+                                        .conversations
+                                        .summaries
+                                        .iter()
+                                        .find(|item| item.peer == peer.device.id);
+                                    (peer, summary)
+                                })
+                                .collect::<Vec<_>>();
+                            peers.sort_by_key(|(_, summary)| {
+                                std::cmp::Reverse(summary.map(|item| item.at))
+                            });
+                            for (device, summary) in peers {
                                 let id = device.device.id;
-                                if ui
-                                    .selectable_label(
-                                        self.conversations.selected == Some(id),
-                                        theme::strong(
-                                            super::shorten(&device.device.name, 28),
-                                            14.0,
-                                            INK,
-                                        ),
-                                    )
-                                    .on_hover_text(&device.device.name)
-                                    .clicked()
-                                {
-                                    self.conversations.select(Some(id));
+                                let online =
+                                    self.lan.presence(id).is_some_and(|status| status.reachable);
+                                if peer_row(
+                                    ui,
+                                    device,
+                                    summary,
+                                    self.conversations.selected == Some(id),
+                                    online,
+                                ) {
+                                    selected = Some(id);
                                 }
                             }
                         });
                 });
             });
+            self.conversations.select(selected);
             if self.conversations.dirty {
                 self.conversations.refresh(&self.store, &self.view.peers);
             }
@@ -140,54 +204,70 @@ impl App {
                 theme::card(WELL, 14).show(ui, |ui| {
                     ui.vertical(|ui| {
                         ui.set_width(chat_width);
-                        self.conversation_panel(ui, peer, (height - 195.0).max(155.0));
+                        ui.set_height(panel_height);
+                        self.conversation_panel(ui, peer);
                     });
                 });
             }
         });
     }
 
-    fn conversation_panel(&mut self, ui: &mut Ui, peer: Uuid, history_height: f32) {
+    fn conversation_panel(&mut self, ui: &mut Ui, peer: Uuid) {
         let name = self
             .view
             .peers
             .iter()
             .find(|entry| entry.device.id == peer)
-            .map_or_else(
-                || "Device".to_owned(),
-                |entry| super::shorten(&entry.device.name, 36),
-            );
+            .map_or("Device", |entry| entry.device.name.as_str());
         let online = self
             .lan
             .presence(peer)
             .is_some_and(|status| status.reachable);
+        let mut copy_archive = false;
         ui.horizontal(|ui| {
-            theme::title(ui, &name);
+            theme::title(ui, &super::shorten(name, 36));
             theme::status(
                 ui,
                 if online { "Online" } else { "Offline" },
                 if online { GREEN } else { QUIET },
             );
-            if let Some(path) = self
-                .conversations
-                .archive
-                .as_ref()
-                .map(|archive| archive.to_string_lossy().into_owned())
-            {
+            if self.conversations.archive.is_some() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::quiet_action(ui, "Copy archive path").clicked() {
-                        self.clipboard_job(Job::CopyText(path));
-                    }
+                    copy_archive = theme::quiet_action(ui, "Copy archive path").clicked();
                 });
             }
         });
+        if copy_archive && let Some(path) = &self.conversations.archive {
+            self.clipboard_job(Job::CopyText(path.to_string_lossy().into_owned()));
+        }
         ui.separator();
-        let mut download = None;
-        let mut preview = None;
-        let mut cancel = None;
+        let attached = self
+            .conversations
+            .drafts
+            .get(&peer)
+            .is_some_and(|draft| draft.image.is_some() || draft.file.is_some());
+        let composer_height = if attached { 204.0 } else { 126.0 };
+        let log_height =
+            (ui.available_height() - composer_height - ui.spacing().item_spacing.y).max(120.0);
+        self.message_log(ui, peer, log_height);
+        self.message_input(ui, peer);
+    }
+
+    fn message_log(&mut self, ui: &mut Ui, peer: Uuid, height: f32) {
+        let focused = self.dialog.is_none() && ui.input(|input| input.focused);
+        let mut seen = Vec::new();
+        let mut action = None;
+        let mut load_earlier = false;
+        let mut thumbnails = Vec::new();
+        let loading = self
+            .conversations
+            .thumbnails
+            .values()
+            .filter(|value| matches!(value, Thumbnail::Loading))
+            .count();
         egui::ScrollArea::vertical()
             .id_salt(("conversation-log", peer))
-            .max_height(history_height)
+            .max_height(height)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
@@ -200,140 +280,288 @@ impl App {
                         MUTED,
                     ));
                 }
-                if self.conversations.has_earlier
-                    && theme::quiet_action(ui, "Load earlier messages").clicked()
-                {
-                    self.conversations.limit += PAGE_SIZE;
-                    self.conversations.dirty = true;
-                    ui.ctx().request_repaint();
+                if self.conversations.has_earlier {
+                    load_earlier = theme::quiet_action(ui, "Load earlier messages").clicked();
                 }
                 for entry in &self.conversations.entries {
-                    let align = if entry.outgoing {
-                        Align::Max
-                    } else {
-                        Align::Min
-                    };
-                    ui.with_layout(Layout::top_down(align), |ui| {
-                        let max_width = ui.available_width() * 0.86;
-                        theme::card(CARD, 9).show(ui, |ui| {
-                            ui.set_max_width(max_width);
-                            match &entry.content {
-                                ConversationContent::Text(text) => {
-                                    ui.label(theme::text(text, 14.0, INK));
-                                }
-                                ConversationContent::File { name, size } => {
-                                    ui.label(theme::strong(name, 14.0, INK));
-                                    ui.horizontal(|ui| {
-                                        ui.label(theme::text(format_bytes(*size), 12.0, MUTED));
-                                        if Path::new(name)
-                                            .extension()
-                                            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-                                            && theme::quiet_action(ui, "View image").clicked()
-                                        {
-                                            preview = Some((entry.row, name.clone()));
+                    ui.push_id(entry.row, |ui| {
+                        let align = if entry.outgoing {
+                            Align::Max
+                        } else {
+                            Align::Min
+                        };
+                        let picture = self.conversations.thumbnails.get(&entry.row);
+                        let max_width = (ui.available_width() * 0.86).min(560.0);
+                        let bubble = ui
+                            .with_layout(Layout::top_down(align), |ui| {
+                                let fill = if entry.outgoing {
+                                    egui::Color32::from_rgb(54, 57, 110)
+                                } else {
+                                    PANEL
+                                };
+                                theme::card(fill, 10)
+                                    .corner_radius(12)
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(max_width);
+                                        match &entry.content {
+                                            ConversationContent::Text(text) => {
+                                                ui.label(theme::text(text, 14.5, INK));
+                                            }
+                                            ConversationContent::File { name, size } => {
+                                                let image = image_name(name)
+                                                    && !matches!(
+                                                        picture,
+                                                        Some(Thumbnail::Ready(None))
+                                                    );
+                                                if let Some(Thumbnail::Ready(Some(texture))) =
+                                                    picture
+                                                {
+                                                    let reply = ui.add(
+                                                        picture_widget(
+                                                            texture,
+                                                            name,
+                                                            vec2(max_width.min(336.0), 224.0),
+                                                        )
+                                                        .sense(egui::Sense::click()),
+                                                    );
+                                                    if reply.clicked() {
+                                                        action = Some(MessageAction::Preview(
+                                                            entry.row,
+                                                            name.clone(),
+                                                            texture.clone(),
+                                                        ));
+                                                    }
+                                                    reply.context_menu(|ui| {
+                                                        if ui.button("Download image").clicked() {
+                                                            action = Some(MessageAction::Download(
+                                                                entry.row,
+                                                                name.clone(),
+                                                            ));
+                                                            ui.close();
+                                                        }
+                                                        if ui.button("Copy image").clicked() {
+                                                            action = Some(MessageAction::Copy(
+                                                                entry.row,
+                                                            ));
+                                                            ui.close();
+                                                        }
+                                                    });
+                                                } else {
+                                                    let title = ui.add(
+                                                        egui::Label::new(theme::strong(
+                                                            name, 14.0, INK,
+                                                        ))
+                                                        .truncate(),
+                                                    );
+                                                    if picture.is_none()
+                                                        && image
+                                                        && loading + thumbnails.len() < 2
+                                                        && ui.is_rect_visible(
+                                                            title.rect.expand(200.0),
+                                                        )
+                                                    {
+                                                        thumbnails.push(entry.row);
+                                                    }
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(theme::text(
+                                                            format_bytes(*size),
+                                                            12.0,
+                                                            MUTED,
+                                                        ));
+                                                        if image {
+                                                            title.context_menu(|ui| {
+                                                                if ui
+                                                                    .button("Download image")
+                                                                    .clicked()
+                                                                {
+                                                                    action = Some(
+                                                                        MessageAction::Download(
+                                                                            entry.row,
+                                                                            name.clone(),
+                                                                        ),
+                                                                    );
+                                                                    ui.close();
+                                                                }
+                                                            });
+                                                        } else if theme::quiet_action(
+                                                            ui, "Download",
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            action = Some(MessageAction::Download(
+                                                                entry.row,
+                                                                name.clone(),
+                                                            ));
+                                                        }
+                                                    });
+                                                }
+                                            }
                                         }
-                                        if theme::quiet_action(ui, "Save as…").clicked() {
-                                            download = Some((entry.row, name.clone()));
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(theme::text(elapsed(entry.at), 11.5, MUTED));
+                                            if entry.outgoing {
+                                                let (label, color) = delivery_label(entry.state);
+                                                ui.label(theme::strong(label, 11.5, color));
+                                            }
+                                            if entry.state.is_pending() {
+                                                if theme::quiet_action(ui, "Cancel").clicked() {
+                                                    action = Some(MessageAction::Cancel(entry.row));
+                                                }
+                                            } else if entry.state != TransferState::Cancelled {
+                                                reaction_picker(ui, entry, &mut action);
+                                            }
+                                        });
+                                        if let Some(error) = &entry.last_error {
+                                            ui.label(theme::text(error, 11.5, AMBER));
                                         }
-                                    });
-                                }
-                            }
-                            let state = match entry.state {
-                                TransferState::Saved => "",
-                                TransferState::Queued => "Queued · ",
-                                TransferState::Sent => "Sent · ",
-                                TransferState::Cancelled => "Cancelled · ",
-                            };
-                            ui.label(theme::text(
-                                format!("{state}{}", elapsed(entry.at)),
-                                11.5,
-                                LAVENDER,
-                            ));
-                            if let Some(error) = &entry.last_error {
-                                ui.label(theme::text(error, 12.0, AMBER));
-                            }
-                            if entry.state == TransferState::Queued
-                                && theme::quiet_action(ui, "Cancel transfer").clicked()
-                            {
-                                cancel = Some(entry.row);
-                            }
-                        });
+                                    })
+                                    .response
+                            })
+                            .inner;
+                        if focused
+                            && !entry.outgoing
+                            && !entry.seen
+                            && ui.clip_rect().intersect(bubble.rect).height() >= 16.0
+                        {
+                            seen.push(entry.row);
+                        }
                     });
                 }
             });
-        if let Some((row, name)) = preview {
-            let result = self.store.item(row).and_then(|item| {
-                ensure!(item.kind() == Kind::File, "Attachment is unavailable");
-                image_texture(ui.ctx(), format!("attachment-{row}"), item.data())
-            });
-            match result {
-                Ok(texture) => self.dialog = Some(Dialog::AttachmentImage { row, name, texture }),
+        for row in thumbnails {
+            self.load_thumbnail(ui.ctx(), row);
+        }
+        if load_earlier {
+            self.conversations.limit += PAGE_SIZE;
+            self.conversations.dirty = true;
+            ui.ctx().request_repaint();
+        }
+        if !seen.is_empty() {
+            match self.store.mark_seen(&seen) {
+                Ok(true) => {
+                    self.conversations.dirty = true;
+                    self.lan.wake_conversations();
+                }
+                Ok(false) => {}
                 Err(error) => self.toast(error.to_string(), true),
             }
         }
-        if let Some((row, name)) = download {
-            self.save_attachment(ui.ctx(), row, &name);
-        }
-        if let Some(row) = cancel {
-            let result = self.store.cancel(row);
-            self.conversations.dirty = true;
-            self.lan.wake_outbox();
-            self.report(result, "Transfer cancelled");
-        }
-
-        ui.separator();
-        let draft = self.conversations.drafts.entry(peer).or_default();
-        ui.add_sized(
-            [ui.available_width(), 59.0],
-            egui::TextEdit::multiline(draft)
-                .hint_text("Write a message…")
-                .char_limit(MAX_TEXT_BYTES),
-        );
-        let can_send = !draft.trim().is_empty();
-        ui.horizontal(|ui| {
-            if theme::quiet_action(ui, "Attach file…").clicked() {
-                self.choose_attachment(ui.ctx(), peer);
+        match action {
+            Some(MessageAction::Preview(row, name, texture)) => {
+                self.dialog = Some(Dialog::AttachmentImage { row, name, texture });
             }
-            if theme::quiet_action(ui, "Send clipboard image").clicked() {
-                self.clipboard_job(Job::ShareImage(peer));
-            }
-            if self
-                .conversations
-                .entries
-                .iter()
-                .any(|entry| entry.state == TransferState::Queued)
-                && theme::quiet_action(ui, "Retry queued").clicked()
-            {
-                let result = self.store.retry_queued();
+            Some(MessageAction::Download(row, name)) => self.save_attachment(ui.ctx(), row, &name),
+            Some(MessageAction::Copy(row)) => self.clipboard_job(Job::CopyAttachmentImage(row)),
+            Some(MessageAction::Cancel(row)) => {
+                let result = self.store.cancel(row);
+                self.conversations.dirty = true;
                 self.lan.wake_outbox();
-                self.report(result, "Queued transfers will retry");
+                self.report(result, "Transfer cancelled");
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let clicked = ui
-                    .add_enabled_ui(can_send, |ui| {
-                        theme::action(ui, "Send message", true).clicked()
-                    })
-                    .inner;
-                if clicked {
-                    let draft = self.conversations.drafts.entry(peer).or_default();
-                    let result = Item::text(Kind::Chat, draft.as_str())
-                        .and_then(|item| self.store.queue(peer, &item))
-                        .map(|_| ());
-                    if result.is_ok() {
-                        draft.clear();
-                        self.conversations.dirty = true;
-                        self.lan.wake_outbox();
-                        ui.ctx().request_repaint();
-                    }
-                    self.report(result, "");
+            Some(MessageAction::React(row, emoji)) => {
+                let result = self.store.react(row, emoji);
+                self.conversations.dirty = true;
+                self.lan.wake_conversations();
+                self.report(result, "");
+            }
+            None => {}
+        }
+    }
+
+    fn message_input(&mut self, ui: &mut Ui, peer: Uuid) {
+        let mut attach = false;
+        let mut paste = false;
+        let mut send = false;
+        let mut retry = false;
+        let pending = self
+            .conversations
+            .entries
+            .iter()
+            .any(|entry| entry.state.is_pending());
+        let draft = self.conversations.drafts.entry(peer).or_default();
+        theme::card(CARD, 11).corner_radius(16).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if draft.image.is_some() || draft.file.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.push_id("clipboard", |ui| draft_attachment(ui, &mut draft.image, "Remove clipboard image"));
+                    ui.push_id("file", |ui| draft_attachment(ui, &mut draft.file, "Remove attached file"));
+                });
+            }
+            let input = egui::ScrollArea::vertical().max_height(60.0).auto_shrink([false, false]).show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.text)
+                        .id_salt(("message-input", peer))
+                        .hint_text(theme::text("Write a message…", 15.0, MUTED))
+                        .font(theme::font(15.0, false))
+                        .text_color(INK)
+                        .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::same(5))
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .return_key(egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Enter))
+                        .char_limit(MAX_TEXT_BYTES),
+                )
+            }).inner;
+            paste = input.has_focus() && ui.input(|input| input.events.iter().any(|event| {
+                matches!(event, egui::Event::Paste(_))
+                    || matches!(event, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command)
+            }));
+            let can_send = !draft.text.trim().is_empty() || draft.image.is_some() || draft.file.is_some();
+            ui.separator();
+            ui.horizontal(|ui| {
+                attach = theme::action(ui, "+  Attach file", false).clicked();
+                if pending {
+                    retry = theme::quiet_action(ui, "Retry queued").clicked();
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    send = ui.add_enabled_ui(can_send, |ui| {
+                        theme::action(ui, "Send", true).on_hover_text("Send message (Ctrl or ⌘ + Enter)").clicked()
+                    }).inner;
+                });
             });
+            if can_send && input.has_focus() {
+                send |= ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+            }
+            if send {
+                input.request_focus();
+            }
         });
+        if send {
+            let result = (|| {
+                let text = (!draft.text.trim().is_empty())
+                    .then(|| Item::text(Kind::Chat, draft.text.as_str()))
+                    .transpose()?;
+                let batch = text
+                    .iter()
+                    .chain(draft.image.iter().map(|entry| &entry.file))
+                    .chain(draft.file.iter().map(|entry| &entry.file))
+                    .collect::<Vec<_>>();
+                self.store.queue_items(peer, &batch)?;
+                Ok(())
+            })();
+            if result.is_ok() {
+                *draft = Draft::default();
+                self.conversations.dirty = true;
+                self.lan.wake_outbox();
+                ui.ctx().request_repaint();
+            }
+            self.report(result, "");
+        }
+        if attach {
+            self.choose_attachment(ui.ctx(), peer);
+        }
+        if paste {
+            self.clipboard_job(Job::StageImage(peer));
+        }
+        if retry {
+            let result = self.store.retry_queued();
+            self.lan.wake_outbox();
+            self.report(result, "Queued transfers will retry");
+        }
     }
 
     fn choose_attachment(&self, ctx: &egui::Context, peer: Uuid) {
         let ctx = ctx.clone();
-        let store = Arc::clone(&self.store);
         let events = self.ui_events.clone();
         thread::spawn(move || {
             let Some(path) = rfd::FileDialog::new()
@@ -342,14 +570,46 @@ impl App {
             else {
                 return;
             };
-            let result = Item::read_file(&path)
-                .and_then(|item| store.queue(peer, &item))
-                .map(|_| ());
-            feedback(&ctx, &events, result, "File queued");
+            match Item::read_file(&path) {
+                Ok(file) => {
+                    let texture = file
+                        .file_name()
+                        .filter(|name| image_name(name))
+                        .and_then(|_| decode_attachment(file.data()).ok())
+                        .map(|image| image_texture(&ctx, "file-draft".into(), image));
+                    desktop::signal(
+                        &events,
+                        &ctx,
+                        DesktopEvent::DraftFile {
+                            peer,
+                            file,
+                            texture,
+                        },
+                    );
+                }
+                Err(error) => feedback(&ctx, &events, Err(error), ""),
+            }
         });
     }
 
-    fn save_attachment(&self, ctx: &egui::Context, row: i64, name: &str) {
+    fn load_thumbnail(&mut self, ctx: &egui::Context, row: i64) {
+        self.conversations
+            .thumbnails
+            .insert(row, Thumbnail::Loading);
+        let store = Arc::clone(&self.store);
+        let ctx = ctx.clone();
+        let events = self.ui_events.clone();
+        thread::spawn(move || {
+            let texture = store
+                .item(row)
+                .ok()
+                .and_then(|item| decode_attachment(item.data()).ok())
+                .map(|image| image_texture(&ctx, format!("attachment-{row}"), image));
+            desktop::signal(&events, &ctx, DesktopEvent::Thumbnail(row, texture));
+        });
+    }
+
+    pub(super) fn save_attachment(&self, ctx: &egui::Context, row: i64, name: &str) {
         let ctx = ctx.clone();
         let store = Arc::clone(&self.store);
         let events = self.ui_events.clone();
@@ -392,4 +652,222 @@ fn feedback(
         Err(error) => DesktopEvent::Feedback(error.to_string(), true),
     };
     desktop::signal(events, ctx, event);
+}
+
+enum MessageAction {
+    Preview(i64, String, TextureHandle),
+    Download(i64, String),
+    Copy(i64),
+    Cancel(i64),
+    React(i64, &'static str),
+}
+
+fn peer_row(
+    ui: &mut Ui,
+    peer: &Peer,
+    summary: Option<&ConversationSummary>,
+    selected: bool,
+    online: bool,
+) -> bool {
+    let name = &peer.device.name;
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 67.0), egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name));
+    let painter = ui.painter();
+    if selected || response.hovered() || response.has_focus() {
+        painter.rect_filled(rect, 10, if selected { CARD } else { WELL });
+        if selected || response.has_focus() {
+            painter.rect_filled(
+                Rect::from_min_size(rect.left_center() - vec2(0.0, 13.0), vec2(3.0, 26.0)),
+                2,
+                LAVENDER,
+            );
+        }
+    }
+    let avatar = rect.left_center() + vec2(25.0, 0.0);
+    painter.circle_filled(avatar, 16.0, if selected { ACCENT } else { CARD });
+    theme::caption(
+        painter,
+        avatar,
+        egui::Align2::CENTER_CENTER,
+        &name.chars().take(1).collect::<String>(),
+        14.0,
+        INK,
+    );
+    if online {
+        painter.circle_filled(avatar + vec2(11.5, 11.5), 4.0, GREEN);
+    }
+    if summary.is_some_and(|entry| entry.unread) {
+        painter.circle_filled(rect.right_center() - vec2(10.0, 0.0), 3.0, LAVENDER);
+    }
+    let mut content = ui.new_child(
+        UiBuilder::new()
+            .max_rect(Rect::from_min_max(
+                rect.min + vec2(49.0, 6.0),
+                rect.max - vec2(17.0, 5.0),
+            ))
+            .layout(Layout::top_down(Align::Min)),
+    );
+    content.spacing_mut().item_spacing.y = 2.0;
+    content.add(
+        egui::Label::new(theme::strong(name, 14.0, INK))
+            .truncate()
+            .selectable(false),
+    );
+    if let Some(entry) = summary {
+        let preview = if entry.outgoing {
+            format!("You · {}", entry.preview)
+        } else {
+            entry.preview.clone()
+        };
+        content.add(
+            egui::Label::new(theme::text(preview, 12.0, MUTED))
+                .truncate()
+                .selectable(false),
+        );
+        let (label, color) = delivery_label(entry.state);
+        let age = elapsed(entry.at);
+        let detail = if entry.outgoing {
+            format!("{label} · {age}")
+        } else {
+            age
+        };
+        content.add(
+            egui::Label::new(theme::text(detail, 11.0, color))
+                .truncate()
+                .selectable(false),
+        );
+    } else {
+        content.label(theme::text("No messages yet", 12.0, QUIET));
+    }
+    response.on_hover_text(name).clicked()
+}
+
+fn delivery_label(state: TransferState) -> (&'static str, egui::Color32) {
+    match state {
+        TransferState::Saved => ("", QUIET),
+        TransferState::Queued => ("Queued", AMBER),
+        TransferState::Sent => ("Sent", MUTED),
+        TransferState::Delivered => ("Delivered", LAVENDER),
+        TransferState::Seen => ("Seen", GREEN),
+        TransferState::Cancelled => ("Cancelled", QUIET),
+    }
+}
+
+fn picture_widget(texture: &TextureHandle, name: &str, bounds: egui::Vec2) -> egui::Image<'static> {
+    let size = texture.size_vec2();
+    let scale = (bounds.x / size.x).min(bounds.y / size.y).min(1.0);
+    egui::Image::new((texture.id(), size * scale))
+        .corner_radius(8)
+        .alt_text(name)
+}
+
+fn image_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
+                .iter()
+                .any(|format| ext.eq_ignore_ascii_case(format))
+        })
+}
+
+fn draft_attachment(ui: &mut Ui, attachment: &mut Option<Attachment>, remove_label: &str) {
+    let Some(entry) = attachment else { return };
+    let name = entry.file.file_name().unwrap_or("Attachment");
+    let remove = theme::card(WELL, 6)
+        .corner_radius(10)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(texture) = &entry.texture {
+                    ui.add(picture_widget(texture, name, vec2(72.0, 58.0)));
+                } else {
+                    super::item_icon(ui, Icon::Clip, LAVENDER);
+                }
+                ui.vertical(|ui| {
+                    ui.set_max_width(136.0);
+                    ui.add(egui::Label::new(theme::strong(name, 12.0, INK)).truncate());
+                    ui.label(theme::text(
+                        format_bytes(entry.file.data().len()),
+                        11.0,
+                        MUTED,
+                    ));
+                });
+                theme::icon_button(ui, Icon::Close, remove_label, 25.0, false).clicked()
+            })
+            .inner
+        })
+        .inner;
+    if remove {
+        *attachment = None;
+    }
+}
+
+fn reaction_picker(ui: &mut Ui, entry: &ConversationEntry, action: &mut Option<MessageAction>) {
+    for (reaction, label) in [
+        (entry.my_reaction.as_deref(), "Your reaction"),
+        (entry.peer_reaction.as_deref(), "Their reaction"),
+    ] {
+        if let Some(reaction) = reaction {
+            ui.label(theme::text(reaction, 15.0, LAVENDER))
+                .on_hover_text(label);
+        }
+    }
+    let button = theme::quiet_action(ui, "React");
+    if button.clicked() {
+        ui.data_mut(|data| data.remove::<bool>(button.id));
+    }
+    egui::Popup::menu(&button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let mut expanded =
+                ui.data_mut(|data| data.get_temp::<bool>(button.id).unwrap_or(false));
+            ui.horizontal(|ui| {
+                for &(emoji, label) in &REACTIONS[..6] {
+                    reaction_button(ui, entry, emoji, label, action);
+                }
+                if ui
+                    .small_button("+")
+                    .on_hover_text("More reactions")
+                    .clicked()
+                {
+                    expanded = !expanded;
+                    ui.data_mut(|data| data.insert_temp(button.id, expanded));
+                }
+            });
+            if expanded {
+                ui.separator();
+                for row in REACTIONS[6..].chunks(6) {
+                    ui.horizontal(|ui| {
+                        for &(emoji, label) in row {
+                            reaction_button(ui, entry, emoji, label, action);
+                        }
+                    });
+                }
+            }
+        });
+}
+
+fn reaction_button(
+    ui: &mut Ui,
+    entry: &ConversationEntry,
+    emoji: &'static str,
+    label: &str,
+    action: &mut Option<MessageAction>,
+) {
+    let selected = entry.my_reaction.as_deref() == Some(emoji);
+    let response = ui.add(
+        egui::Button::new(theme::text(emoji, 19.0, if selected { AMBER } else { INK }))
+            .min_size(vec2(32.0, 32.0))
+            .selected(selected),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
+    });
+    if response.on_hover_text(label).clicked() {
+        *action = Some(MessageAction::React(entry.row, emoji));
+        ui.close();
+    }
 }

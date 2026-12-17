@@ -7,7 +7,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{Device, Item, Kind, model::valid_file_name};
+use crate::{Device, Item, Kind, conversation::Update, model::valid_file_name};
 
 const PROLOGUE: &[u8] = b"N4TSUCLIP LAN 1";
 const NOISE: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
@@ -71,6 +71,8 @@ pub(crate) enum Request {
     Ping {
         from: Uuid,
         port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        updates: Option<Vec<Update>>,
     },
     Transfer {
         from: Uuid,
@@ -82,6 +84,7 @@ pub(crate) enum Request {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Reply {
     Ready,
+    Updated,
     Pair { device: Device, port: u16 },
     Decision(bool),
     SendData,

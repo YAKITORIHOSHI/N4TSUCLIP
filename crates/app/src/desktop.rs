@@ -15,6 +15,17 @@ const APP_ICON: &[u8] = include_bytes!("../assets/n4tsuclip.png");
 pub enum DesktopEvent {
     Feedback(String, bool),
     Lan(n4tsuclip_core::Event),
+    DraftImage {
+        peer: Option<uuid::Uuid>,
+        file: n4tsuclip_core::Item,
+        texture: egui::TextureHandle,
+    },
+    DraftFile {
+        peer: uuid::Uuid,
+        file: n4tsuclip_core::Item,
+        texture: Option<egui::TextureHandle>,
+    },
+    Thumbnail(i64, Option<egui::TextureHandle>),
     #[cfg(target_os = "windows")]
     NetworkProfiles(String),
     Open,

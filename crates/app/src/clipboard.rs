@@ -1,6 +1,11 @@
 use std::{
+    io::Cursor,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -10,12 +15,17 @@ use clipboard_rs::{Clipboard, ClipboardContext, ContentFormat};
 #[cfg(not(target_os = "linux"))]
 use clipboard_rs::{RustImageData, common::RustImage};
 use eframe::egui;
-use n4tsuclip_core::{Event, Item, Kind, Lan, MAX_IMAGE_BYTES, MAX_TEXT_BYTES, Store};
 #[cfg(not(target_os = "linux"))]
-use n4tsuclip_core::{MAX_PIXELS, decode_png};
+use n4tsuclip_core::MAX_PIXELS;
+use n4tsuclip_core::{
+    Event, Item, Kind, Lan, MAX_IMAGE_BYTES, MAX_TEXT_BYTES, Store, decode_attachment, decode_png,
+};
 use uuid::Uuid;
 
-use crate::desktop::{DesktopEvent, Notifier, signal};
+use crate::{
+    app::image_texture,
+    desktop::{DesktopEvent, Notifier, signal},
+};
 
 type Fingerprint = (Kind, [u8; 32]);
 #[cfg(target_os = "linux")]
@@ -26,7 +36,7 @@ pub enum Job {
     CopyText(String),
     CopyAttachmentImage(i64),
     Share(Uuid),
-    ShareImage(Uuid),
+    StageImage(Uuid),
 }
 
 #[derive(Clone)]
@@ -38,6 +48,7 @@ pub struct ClipboardStatus {
 pub struct ClipboardAgent {
     jobs: mpsc::SyncSender<Job>,
     status: Arc<Mutex<ClipboardStatus>>,
+    watch_images: Arc<AtomicBool>,
 }
 
 impl ClipboardAgent {
@@ -54,6 +65,8 @@ impl ClipboardAgent {
             issue: None,
         }));
         let agent_status = Arc::clone(&status);
+        let watch_images = Arc::new(AtomicBool::new(false));
+        let watcher_active = Arc::clone(&watch_images);
         let mut events = lan.subscribe();
         thread::Builder::new().name("n4tsuclip-clipboard".to_owned()).spawn(move || {
             let mut state = Watcher::new();
@@ -114,7 +127,10 @@ impl ClipboardAgent {
                 }
                 if Instant::now() >= next_poll {
                     let mode = settings.filter(|settings| settings.sync).map(|settings| settings.share_all);
-                    let issue = state.poll(&store, mode).err().map(|error| error.to_string());
+                    let watch = watcher_active.load(Ordering::Relaxed);
+                    let issue = state.poll(&store, mode, watch, |item| {
+                        stage_image(&ui, &ctx, None, item)
+                    }).err().map(|error| error.to_string());
                     if state.backend.is_some() {
                         agent_status.lock().expect("clipboard status").issue = issue.clone();
                     }
@@ -135,7 +151,9 @@ impl ClipboardAgent {
                     Ok(Job::CopyAttachmentImage(row)) => {
                         let result = store.item(row).and_then(|file| {
                             ensure!(file.kind() == Kind::File, "Attachment is unavailable");
-                            state.write(&Item::png(file.data().to_vec())?)
+                            let mut png = Cursor::new(Vec::new());
+                            decode_attachment(file.data())?.write_to(&mut png, image::ImageFormat::Png)?;
+                            state.write(&Item::png(png.into_inner())?)
                         });
                         feedback(&ui, &ctx, result, "Image copied to clipboard");
                     }
@@ -143,21 +161,24 @@ impl ClipboardAgent {
                         let result = state.read_for_share().and_then(|item| store.queue(peer, &item)).map(|_| ());
                         feedback(&ui, &ctx, result, "Clipboard item queued");
                     }
-                    Ok(Job::ShareImage(peer)) => {
-                        let result = state.read_for_share().and_then(|item| {
-                            ensure!(item.kind() == Kind::Image, "Copy an image first");
-                            let file = Item::file("clipboard.png", item.data().to_vec())?;
-                            store.queue(peer, &file)?;
-                            Ok(())
-                        });
-                        feedback(&ui, &ctx, result, "Clipboard image queued");
+                    Ok(Job::StageImage(peer)) => {
+                        if let Ok(item) = state.read_for_share()
+                            && item.kind() == Kind::Image
+                            && let Err(error) = stage_image(&ui, &ctx, Some(peer), &item)
+                        {
+                            feedback(&ui, &ctx, Err(error), "");
+                        }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }
         })?;
-        Ok(Self { jobs, status })
+        Ok(Self {
+            jobs,
+            status,
+            watch_images,
+        })
     }
 
     pub fn send(&self, job: Job) -> Result<()> {
@@ -169,6 +190,31 @@ impl ClipboardAgent {
     pub fn status(&self) -> ClipboardStatus {
         self.status.lock().expect("clipboard status").clone()
     }
+
+    pub fn watch_images(&self, active: bool) {
+        self.watch_images.store(active, Ordering::Relaxed);
+    }
+}
+
+fn stage_image(
+    ui: &mpsc::Sender<DesktopEvent>,
+    ctx: &egui::Context,
+    peer: Option<Uuid>,
+    item: &Item,
+) -> Result<()> {
+    let preview = decode_png(item.data())?;
+    let file = Item::file("clipboard.png", item.data().to_vec())?;
+    let texture = image_texture(ctx, "clipboard-draft".into(), preview);
+    signal(
+        ui,
+        ctx,
+        DesktopEvent::DraftImage {
+            peer,
+            file,
+            texture,
+        },
+    );
+    Ok(())
 }
 
 fn feedback(
@@ -354,6 +400,24 @@ impl ClipboardBackend for SystemClipboard {
         #[cfg(not(target_os = "linux"))]
         let gnome_files = false;
         let files = include_files && (gnome_files || self.clipboard.has(ContentFormat::Files));
+        #[cfg(target_os = "linux")]
+        let image_mime = if files {
+            None
+        } else {
+            let formats = self.clipboard.available_formats().unwrap_or_default();
+            [
+                "image/png",
+                "image/jpeg",
+                "image/webp",
+                "image/gif",
+                "image/bmp",
+            ]
+            .into_iter()
+            .find(|mime| formats.iter().any(|format| format == mime))
+        };
+        #[cfg(target_os = "linux")]
+        let png = image_mime.is_some();
+        #[cfg(not(target_os = "linux"))]
         let png = !files && self.clipboard.has(ContentFormat::Image);
         let text = !files && !png && self.clipboard.has(ContentFormat::Text);
         if !files && !png && !text {
@@ -367,7 +431,17 @@ impl ClipboardBackend for SystemClipboard {
                 .map_or(Snapshot::Empty, Snapshot::File)
         } else if png {
             #[cfg(target_os = "linux")]
-            let bytes = clipboard_result(self.clipboard.get_buffer("image/png"))?;
+            let bytes = {
+                let mime = image_mime.context("Clipboard image format is unavailable")?;
+                let bytes = clipboard_result(self.clipboard.get_buffer(mime))?;
+                if mime == "image/png" {
+                    bytes
+                } else {
+                    let mut png = Cursor::new(Vec::new());
+                    decode_attachment(&bytes)?.write_to(&mut png, image::ImageFormat::Png)?;
+                    png.into_inner()
+                }
+            };
             #[cfg(not(target_os = "linux"))]
             let bytes = {
                 let image = clipboard_result(self.clipboard.get_image())?;
@@ -470,6 +544,8 @@ struct Watcher {
     mode: Option<bool>,
     last_sequence: Option<u64>,
     last_seen: Option<ClipboardValue>,
+    last_draft: Option<Fingerprint>,
+    watching_images: bool,
     last_issue: Option<String>,
 }
 
@@ -480,34 +556,56 @@ impl Watcher {
             mode: None,
             last_sequence: None,
             last_seen: None,
+            last_draft: None,
+            watching_images: false,
             last_issue: None,
         }
     }
 
-    fn poll(&mut self, store: &Store, mode: Option<bool>) -> Result<()> {
-        let Some(share_all) = mode else {
+    fn poll(
+        &mut self,
+        store: &Store,
+        mode: Option<bool>,
+        watch_images: bool,
+        stage: impl FnOnce(&Item) -> Result<()>,
+    ) -> Result<()> {
+        if mode.is_none() && !watch_images {
             self.mode = None;
+            self.watching_images = false;
             self.last_sequence = None;
             self.last_seen = None;
             return Ok(());
-        };
+        }
         let Some(backend) = &self.backend else {
             return Ok(());
         };
         let before = backend.sequence();
-        if self.mode == mode && before.is_some() && before == self.last_sequence {
+        if self.mode == mode
+            && self.watching_images == watch_images
+            && before.is_some()
+            && before == self.last_sequence
+        {
             return Ok(());
         }
-        let snapshot = backend.read(share_all)?;
+        let snapshot = backend.read(mode == Some(true))?;
         if before != backend.sequence() {
             return Ok(());
         }
         let value = snapshot.value();
-        let changed = self.mode == mode && self.last_seen != value;
+        let capture = mode.is_some() && self.mode == mode && self.last_seen != value;
+        let image = match &value {
+            Some(ClipboardValue::Content(fingerprint @ (Kind::Image, _))) => Some(*fingerprint),
+            _ => None,
+        };
+        if self.last_draft != image {
+            self.last_draft = None;
+        }
+        let stage_image = watch_images && image.is_some() && self.last_draft.is_none();
         self.last_seen = value;
         self.mode = mode;
+        self.watching_images = watch_images;
         self.last_sequence = before;
-        if !changed {
+        if !capture && !stage_image {
             return Ok(());
         }
         let item = match snapshot {
@@ -521,11 +619,20 @@ impl Watcher {
             }
             _ => return Ok(()),
         };
-        let (_, skipped) = store.capture_if_mode(&item, mode)?;
-        ensure!(
-            skipped == 0,
-            "Outbox full · {skipped} device(s) missed the latest clipboard change"
-        );
+        let staged = if stage_image {
+            self.last_draft = image;
+            stage(&item)
+        } else {
+            Ok(())
+        };
+        if capture {
+            let (_, skipped) = store.capture_if_mode(&item, mode)?;
+            ensure!(
+                skipped == 0,
+                "Outbox full · {skipped} device(s) missed the latest clipboard change"
+            );
+        }
+        staged?;
         Ok(())
     }
 
@@ -553,6 +660,7 @@ impl Watcher {
             item.kind()
         };
         self.last_seen = Some(ClipboardValue::Content((kind, item.digest())));
+        self.last_draft = (kind == Kind::Image).then_some((kind, item.digest()));
         self.last_sequence = backend.sequence();
         Ok(())
     }
