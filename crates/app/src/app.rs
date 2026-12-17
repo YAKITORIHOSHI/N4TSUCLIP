@@ -1512,6 +1512,13 @@ impl App {
                 self.dialog = Some(Dialog::Clear);
             }
         });
+        ui.collapsing("Montserrat font license", |ui| {
+            ui.label(theme::text(
+                include_str!("../../../src/fonts/Montserrat/OFL.txt"),
+                12.5,
+                MUTED,
+            ));
+        });
     }
 
     fn pair_with(&mut self, addresses: Vec<SocketAddr>, device: Option<Uuid>) {
