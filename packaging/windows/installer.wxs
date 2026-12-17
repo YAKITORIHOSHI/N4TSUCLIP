@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="53C4DF56-DDF3-4922-8CAE-D633E6ABCD8B"
-           Name="N4TSUCLIP" Manufacturer="N4TSUCLIP" Version="0.1.4" Language="1033"
+  <Product Id="CDB2F9DC-EB9E-4C04-954D-CB1DC25CC9E6"
+           Name="N4TSUCLIP" Manufacturer="N4TSUCLIP" Version="0.1.5" Language="1033"
            UpgradeCode="462BF262-A1BD-4743-9CED-2F9A93492423">
     <Package Description="N4TSUCLIP Windows x64 Installer"
              InstallerVersion="500" Compressed="yes" InstallScope="perUser" />
@@ -50,7 +50,12 @@
     <UI Id="N4TSUCLIPSetup">
       <TextStyle Id="SetupText" FaceName="Tahoma" Size="9" />
       <TextStyle Id="SetupHeading" FaceName="Tahoma" Size="14" Bold="yes" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
       <Property Id="DefaultUIFont" Value="SetupText" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
 
       <!-- wixl uses the first authored control as the start of keyboard navigation. -->
       <Dialog Id="ReadyToInstall" Width="325" Height="151" Title="[ProductName] Setup">
@@ -75,9 +80,10 @@
           <Publish Event="EndDialog" Value="Exit">1</Publish>
         </Control>
         <Control Id="Repair" Type="PushButton" X="173" Y="125" Width="62" Height="17" Text="Repair">
-          <Publish Event="ReinstallMode" Value="amus" Order="1">1</Publish>
-          <Publish Event="Reinstall" Value="All" Order="2">1</Publish>
-          <Publish Event="EndDialog" Value="Return" Order="3">1</Publish>
+          <Publish Property="WixUI_InstallMode" Value="Repair" Order="1">1</Publish>
+          <Publish Event="ReinstallMode" Value="amus" Order="2">1</Publish>
+          <Publish Event="Reinstall" Value="All" Order="3">1</Publish>
+          <Publish Event="EndDialog" Value="Return" Order="4">1</Publish>
         </Control>
         <Control Id="Heading" Type="Text" X="17" Y="16" Width="291" Height="22"
                  Text="{\SetupHeading}[ProductName] is installed" />
@@ -94,7 +100,22 @@
         <Control Id="Heading" Type="Text" X="17" Y="16" Width="291" Height="22"
                  Text="{\SetupHeading}Setup complete" />
         <Control Id="Description" Type="Text" X="17" Y="53" Width="291" Height="42"
-                 Text="Open [ProductName] from the Start menu." />
+                 Text="Open [ProductName] from the Start menu." HideCondition="REMOVE~=&quot;ALL&quot;" />
+        <Control Id="RemovedDescription" Type="Text" X="17" Y="53" Width="291" Height="42"
+                 Hidden="yes" Text="[ProductName] was removed from your Windows account."
+                 ShowCondition="REMOVE~=&quot;ALL&quot;" />
+        <Control Id="Divider" Type="Line" X="0" Y="115" Width="325" Height="0" />
+      </Dialog>
+
+      <Dialog Id="SetupCancelled" Width="325" Height="151" Title="[ProductName] Setup">
+        <Control Id="Close" Type="PushButton" X="246" Y="125" Width="62" Height="17"
+                 Default="yes" Cancel="yes" Text="Close">
+          <Publish Event="EndDialog" Value="Exit">1</Publish>
+        </Control>
+        <Control Id="Heading" Type="Text" X="17" Y="16" Width="291" Height="22"
+                 Text="{\SetupHeading}Setup cancelled" />
+        <Control Id="Description" Type="Text" X="17" Y="53" Width="291" Height="42"
+                 Text="You can run setup again to install [ProductName]." />
         <Control Id="Divider" Type="Line" X="0" Y="115" Width="325" Height="0" />
       </Dialog>
 
@@ -113,9 +134,11 @@
       <InstallUISequence>
         <Show Dialog="ReadyToInstall" Sequence="1280">NOT Installed AND NOT REMOVE AND UILevel &gt;= 5</Show>
         <Show Dialog="AlreadyInstalled" Sequence="1281">Installed AND NOT REMOVE AND NOT REINSTALL AND UILevel &gt;= 5</Show>
-        <Show Dialog="SetupComplete" OnExit="success">NOT REMOVE AND UILevel &gt;= 5</Show>
-        <Show Dialog="SetupFailed" OnExit="error">UILevel &gt;= 5</Show>
+        <Show Dialog="SetupComplete" OnExit="success" />
+        <Show Dialog="SetupCancelled" OnExit="cancel">NOT Installed OR REINSTALL OR REMOVE</Show>
+        <Show Dialog="SetupFailed" OnExit="error" />
       </InstallUISequence>
     </UI>
+    <UIRef Id="WixUI_Common" />
   </Fragment>
 </Wix>
