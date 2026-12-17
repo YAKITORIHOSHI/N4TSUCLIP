@@ -2760,6 +2760,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "n4tsuclip-android"
+version = "0.1.7"
+dependencies = [
+ "anyhow",
+ "image",
+ "jni",
+ "n4tsuclip-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "n4tsuclip-core"
 version = "0.1.7"
 dependencies = [

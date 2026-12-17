@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.N4TSUCLIP" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#1A1E39</item>
+    </style>
+</resources>

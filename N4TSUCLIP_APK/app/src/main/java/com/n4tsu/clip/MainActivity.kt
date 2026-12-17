@@ -1,0 +1,340 @@
+package com.n4tsu.clip
+
+import android.content.ClipboardManager
+import android.content.pm.PackageManager
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.dp
+import com.n4tsu.clip.ui.theme.N4TSUCLIPTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+
+private const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
+
+class MainActivity : ComponentActivity() {
+    private var focused by mutableStateOf(false)
+    private var active by mutableStateOf(false)
+    private var allowed by mutableStateOf(false)
+    private var multicast: WifiManager.MulticastLock? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        val files = DeviceFiles(applicationContext)
+        setContent { N4TSUCLIPTheme { MobileApp(files) } }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPermission()
+        active = true
+        multicast = runCatching {
+            applicationContext.getSystemService(WifiManager::class.java)
+                .createMulticastLock("N4TSUCLIP").apply { acquire() }
+        }.getOrNull()
+    }
+
+    override fun onPause() {
+        active = false
+        multicast?.release()
+        multicast = null
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        focused = hasFocus
+    }
+
+    private fun refreshPermission() {
+        allowed = Build.VERSION.SDK_INT < 37 || checkSelfPermission(LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+    }
+
+    @Composable
+    private fun MobileApp(files: DeviceFiles) {
+        val scope = rememberCoroutineScope()
+        val snackbar = remember { SnackbarHostState() }
+        var screen by rememberSaveable { mutableStateOf("Chats") }
+        var peer by rememberSaveable { mutableStateOf<String?>(null) }
+        var snapshot by remember { mutableStateOf(JSONObject()) }
+        var started by remember { mutableStateOf(false) }
+        var error by remember { mutableStateOf<String?>(null) }
+        var restart by remember { mutableIntStateOf(0) }
+        var busy by remember { mutableStateOf(false) }
+        var draft by remember { mutableStateOf<DraftFile?>(null) }
+        var revision by remember { mutableIntStateOf(0) }
+        var lastClip by remember { mutableStateOf<Long?>(null) }
+        var exportRow by rememberSaveable { mutableStateOf<Long?>(null) }
+        var answering by remember { mutableStateOf<String?>(null) }
+        val sync = snapshot.optBoolean("sync")
+        val canRead = active && focused && allowed && started
+        val chatPeer = peer.takeIf { screen == "Chats" }
+        val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { refreshPermission() }
+
+        fun notice(message: String) {
+            scope.launch { snackbar.showSnackbar(message, withDismissAction = true) }
+        }
+
+        suspend fun handle(work: suspend () -> Unit) {
+            try {
+                work()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                notice(failure.localizedMessage ?: "Action failed")
+            }
+        }
+
+        fun runAction(work: suspend () -> Unit) {
+            if (busy) return
+            busy = true
+            scope.launch {
+                try {
+                    handle(work)
+                } finally {
+                    busy = false
+                }
+            }
+        }
+
+        fun setDraft(next: DraftFile?) {
+            draft?.file?.delete()
+            draft = next
+        }
+
+        val attach = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) runAction { setDraft(files.stage(uri)) }
+        }
+        val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+            val row = exportRow
+            exportRow = null
+            if (uri != null && row != null) runAction {
+                files.export(row, uri)
+                notice("Attachment downloaded")
+            }
+        }
+
+        LaunchedEffect(allowed, restart) {
+            if (!allowed || started) return@LaunchedEffect
+            error = null
+            try {
+                files.start()
+                started = true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                error = failure.localizedMessage ?: "Could not open N4TSUCLIP"
+            } catch (_: LinkageError) {
+                error = "This installation is missing the native library for your device"
+            }
+        }
+
+        LaunchedEffect(allowed, started, active, chatPeer, screen) {
+            if (!allowed || !started || !active) return@LaunchedEffect
+            while (isActive) {
+                try {
+                    val next = call("poll", "peer" to chatPeer, "history" to (screen == "Clipboard"), "focused" to focused)
+                    snapshot = next
+                    error = null
+                    next.optionalString("notice")?.let(::notice)
+                    next.optJSONObject("apply")?.let { clip ->
+                        val row = clip.getLong("row")
+                        if (focused && active) {
+                            handle {
+                                if (files.copyItem(row, clip.getBoolean("image")) { focused && active }) {
+                                    call("applied", "row" to row)
+                                }
+                            }
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    error = failure.localizedMessage ?: "Could not read the session"
+                }
+                delay(650)
+            }
+        }
+
+        DisposableEffect(files, active) {
+            val listener = ClipboardManager.OnPrimaryClipChangedListener { revision++ }
+            if (active) files.clipboard.addPrimaryClipChangedListener(listener)
+            onDispose { if (active) files.clipboard.removePrimaryClipChangedListener(listener) }
+        }
+
+        LaunchedEffect(canRead, revision, sync, chatPeer) {
+            if (!canRead) return@LaunchedEffect
+            delay(120)
+            handle {
+                val current = files.revision(revision)
+                val previous = lastClip
+                lastClip = current
+                if (previous == null || previous == current || (!sync && chatPeer == null)) return@handle
+                val clip = files.readClipboard(imagesOnly = !sync) ?: return@handle
+                val image = clip.image
+                if (image == null) {
+                    if (sync) call("clip", "text" to clip.text)
+                } else {
+                    val file = files.stage(image, files.clipboardImageName(image))
+                    var kept = false
+                    try {
+                        if (chatPeer != null && draft == null && !busy) {
+                            val preview = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { draftThumbnail(file.file) }
+                            if (preview != null && draft == null && !busy) {
+                                setDraft(file)
+                                kept = true
+                            }
+                        }
+                        if (sync) call("clip", "path" to file.file.absolutePath)
+                    } finally {
+                        if (!kept) file.file.delete()
+                    }
+                }
+            }
+        }
+
+        BackHandler(chatPeer != null) {
+            peer = null
+            setDraft(null)
+        }
+
+        val devices = snapshot.entries("devices")
+        val selected = devices.find { it.getString("id") == chatPeer }
+        Scaffold(snackbarHost = { SnackbarHost(snackbar) }) { insets ->
+            Column(
+                Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets).imePadding().padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Image(painterResource(R.drawable.n4tsuclip), null, Modifier.size(34.dp))
+                    Text("N4TSUCLIP", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                    if (started && allowed && error == null) Text("LAN ready", color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelMedium)
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (tab in listOf("Chats", "Clipboard", "Devices")) {
+                        val modifier = Modifier.weight(1f)
+                        if (tab == screen) Button({}, modifier) { Text(tab) }
+                        else OutlinedButton({ screen = tab }, modifier) { Text(tab) }
+                    }
+                }
+                if (!allowed) {
+                    Text("Allow local network access to find and connect to your devices.")
+                    Button({ permission.launch(LOCAL_NETWORK) }) { Text("Allow local network") }
+                } else if (!started || error != null) {
+                    Text(error ?: "Opening encrypted storage…")
+                    if (!started && error != null) OutlinedButton({ restart++ }) { Text("Retry") }
+                } else when (screen) {
+                    "Chats" -> if (selected == null) {
+                        ChatList(devices, openDevices = { screen = "Devices" }) { id ->
+                            if (peer != id) setDraft(null)
+                            peer = id
+                        }
+                    } else {
+                        val messages = if (snapshot.optionalString("peer") == chatPeer) snapshot.entries("messages") else emptyList()
+                        ChatPane(selected, messages, snapshot.reactions(), draft, busy, canRead,
+                            back = { peer = null; setDraft(null) },
+                            attach = { attach.launch(arrayOf("*/*")) },
+                            remove = { setDraft(null) },
+                            submit = { text, done -> runAction {
+                                val file = draft?.let { JSONObject().put("path", it.file.absolutePath).put("name", it.name) }
+                                call("send", "peer" to chatPeer, "text" to text, "attachment" to file)
+                                setDraft(null)
+                                done()
+                            } },
+                            download = { row, name -> exportRow = row; export.launch(name) },
+                            copy = { row -> runAction {
+                                if (files.copyItem(row, false) { focused && active }) notice("Copied")
+                            } },
+                            seen = { rows -> handle { call("seen", "rows" to rows) } },
+                            react = { row, emoji -> runAction { call("react", "row" to row, "emoji" to emoji) } },
+                            cancel = { row -> runAction { call("cancel", "row" to row) } },
+                            retry = { runAction { call("retry") } },
+                        )
+                    }
+                    "Clipboard" -> ClipboardPane(devices, snapshot.entries("clips")) { row, image ->
+                        runAction {
+                            if (files.copyItem(row, image) { focused && active }) notice("Copied")
+                        }
+                    }
+                    "Devices" -> DevicesPane(snapshot, busy,
+                        pair = { address -> runAction { call("pair", "address" to address) } },
+                        sync = { enabled -> runAction {
+                            lastClip = files.revision(revision)
+                            call("sync", "enabled" to enabled)
+                        } },
+                        update = { id, send, apply -> runAction { call("peer_sync", "peer" to id, "send" to send, "apply" to apply) } },
+                        forget = { id -> runAction { call("forget", "peer" to id) } },
+                        copyAddress = { address -> files.copyAddress(address); notice("Address copied") },
+                    )
+                }
+            }
+        }
+
+        val request = snapshot.entries("requests").firstOrNull { it.getString("id") != answering && !it.optBoolean("confirmed") }
+        if (allowed && request != null) {
+            val id = request.getString("id")
+            fun answer(accept: Boolean) {
+                answering = id
+                scope.launch {
+                    handle { call("confirm", "id" to id, "accepted" to accept) }
+                    delay(900)
+                    answering = null
+                }
+            }
+            AlertDialog(
+                onDismissRequest = {},
+                title = { Text("Pair with ${request.getString("name")}") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(request.getString("address"))
+                        Text("Compare this code on both devices.")
+                        Text(request.getString("code"), style = MaterialTheme.typography.headlineSmall)
+                    }
+                },
+                dismissButton = { OutlinedButton({ answer(false) }) { Text("Reject") } },
+                confirmButton = { Button({ answer(true) }) { Text("Codes match") } },
+            )
+        }
+    }
+}

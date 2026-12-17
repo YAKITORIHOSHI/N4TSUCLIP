@@ -1,6 +1,6 @@
 # N4TSUCLIP
 
-N4TSUCLIP is a Rust desktop app for clipboard sync, private conversations, and file sharing between devices on a LAN or VPN. Its dashboard uses the indigo palette, navigation rail, activity chart, and network panel from the supplied design reference.
+N4TSUCLIP syncs clipboards, private conversations, and files between desktop and Android devices on a LAN or VPN.
 
 ## Run
 
@@ -11,6 +11,8 @@ On Windows 10 or 11 x64, run `N4TSUCLIP-Setup-0.1.7-x64.msi`. On Windows 11 ARM6
 Windows builds are currently unsigned. SmartScreen may show an unknown-publisher or reputation warning. The release includes `SHA256SUMS` for checking downloaded files with `Get-FileHash`. [Microsoft’s SmartScreen guidance](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
 
 Use `UBUNTU` on x64 for Linux Mint, Fedora, or Ubuntu 24.04 and 26.04 LTS. Use `UBUNTU_ARM64` on Ubuntu 24.04 LTS ARM64. Mark the downloaded file executable with `chmod +x` before launching it. The x64 release uses a glibc 2.35 baseline and the ARM64 release uses 2.39. Both use the system's desktop OpenGL libraries. The first launch registers the app in the desktop application menu. Keep the executable at its launch location or run it again after moving it.
+
+On Android 7.0 or later, download `N4TSUCLIP-Android-0.1.7.apk` from the release and open it on your device. If Android 17 requests local network access, choose **Allow local network**. Open **Devices** and enter your desktop’s address and port. Compare the pairing code on both devices. Clipboard sync reads new copies while the Android app has focus. [Android source and build instructions](N4TSUCLIP_APK/README.md)
 
 To build from source, install Rust 1.92 or newer, Perl, and a native C toolchain for the bundled SQLCipher and OpenSSL build. Use the Visual Studio C++ Build Tools and a native Perl on Windows, the Xcode Command Line Tools on macOS, or a C compiler and a desktop OpenGL stack on Linux.
 
