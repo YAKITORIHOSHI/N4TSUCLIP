@@ -50,8 +50,7 @@ jobs:
 
   installers:
     needs: desktop
-    runs-on: ubuntu-24.04
-    container: ubuntu:26.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -59,7 +58,7 @@ jobs:
           pattern: WINDOWS*.exe
           merge-multiple: true
           path: LAUNCHER
-      - run: apt-get update && apt-get install -y --no-install-recommends wixl msitools python3
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends wixl msitools python3
       - shell: bash
         run: |
           bash packaging/windows/build-msi.sh x64
