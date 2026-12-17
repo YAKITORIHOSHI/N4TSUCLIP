@@ -120,13 +120,13 @@ pub fn activity(ui: &mut Ui, history: &[HistoryEntry], window: &mut Window) {
             theme::title(ui, "Transfer activity");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .selectable_label(*window == Window::Week, theme::text("7 days", 12.0, INK))
+                    .add(theme::button("7 days").selected(*window == Window::Week))
                     .clicked()
                 {
                     *window = Window::Week;
                 }
                 if ui
-                    .selectable_label(*window == Window::Day, theme::text("24 hours", 12.0, INK))
+                    .add(theme::button("24 hours").selected(*window == Window::Day))
                     .clicked()
                 {
                     *window = Window::Day;

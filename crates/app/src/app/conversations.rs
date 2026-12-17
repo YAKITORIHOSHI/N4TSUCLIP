@@ -234,7 +234,7 @@ impl App {
             );
             if self.conversations.archive.is_some() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    copy_archive = theme::quiet_action(ui, "Copy archive path").clicked();
+                    copy_archive = theme::action(ui, "Copy archive path", false).clicked();
                 });
             }
         });
@@ -287,7 +287,7 @@ impl App {
                     ));
                 }
                 if self.conversations.has_earlier {
-                    load_earlier = theme::quiet_action(ui, "Load earlier messages").clicked();
+                    load_earlier = theme::action(ui, "Load earlier messages", false).clicked();
                 }
                 for entry in &self.conversations.entries {
                     ui.push_id(entry.row, |ui| {
@@ -323,13 +323,20 @@ impl App {
                                                     picture
                                                 {
                                                     let reply = ui.add(
-                                                        picture_widget(
+                                                        egui::Button::new(picture_widget(
                                                             texture,
                                                             name,
                                                             vec2(max_width.min(336.0), 224.0),
-                                                        )
-                                                        .sense(egui::Sense::click()),
+                                                        ))
+                                                        .frame(true),
                                                     );
+                                                    reply.widget_info(|| {
+                                                        egui::WidgetInfo::labeled(
+                                                            egui::WidgetType::Button,
+                                                            true,
+                                                            format!("Preview {name}"),
+                                                        )
+                                                    });
                                                     if reply.clicked() {
                                                         action = Some(MessageAction::Preview(
                                                             entry.row,
@@ -338,14 +345,22 @@ impl App {
                                                         ));
                                                     }
                                                     reply.context_menu(|ui| {
-                                                        if ui.button("Download image").clicked() {
+                                                        if theme::action(
+                                                            ui,
+                                                            "Download image",
+                                                            false,
+                                                        )
+                                                        .clicked()
+                                                        {
                                                             action = Some(MessageAction::Download(
                                                                 entry.row,
                                                                 name.clone(),
                                                             ));
                                                             ui.close();
                                                         }
-                                                        if ui.button("Copy image").clicked() {
+                                                        if theme::action(ui, "Copy image", false)
+                                                            .clicked()
+                                                        {
                                                             action = Some(MessageAction::Copy(
                                                                 entry.row,
                                                             ));
@@ -357,7 +372,8 @@ impl App {
                                                         egui::Label::new(theme::strong(
                                                             name, 14.0, INK,
                                                         ))
-                                                        .truncate(),
+                                                        .truncate()
+                                                        .selectable(false),
                                                     );
                                                     if picture.is_none()
                                                         && image
@@ -374,25 +390,9 @@ impl App {
                                                             12.0,
                                                             MUTED,
                                                         ));
-                                                        if image {
-                                                            title.context_menu(|ui| {
-                                                                if ui
-                                                                    .button("Download image")
-                                                                    .clicked()
-                                                                {
-                                                                    action = Some(
-                                                                        MessageAction::Download(
-                                                                            entry.row,
-                                                                            name.clone(),
-                                                                        ),
-                                                                    );
-                                                                    ui.close();
-                                                                }
-                                                            });
-                                                        } else if theme::quiet_action(
-                                                            ui, "Download",
-                                                        )
-                                                        .clicked()
+                                                        if !image
+                                                            && theme::action(ui, "Download", false)
+                                                                .clicked()
                                                         {
                                                             action = Some(MessageAction::Download(
                                                                 entry.row,
@@ -410,7 +410,7 @@ impl App {
                                                 ui.label(theme::strong(label, 11.5, color));
                                             }
                                             if entry.state.is_pending() {
-                                                if theme::quiet_action(ui, "Cancel").clicked() {
+                                                if theme::action(ui, "Cancel", false).clicked() {
                                                     action = Some(MessageAction::Cancel(entry.row));
                                                 }
                                             } else if entry.state != TransferState::Cancelled {
@@ -517,7 +517,7 @@ impl App {
             ui.horizontal(|ui| {
                 attach = theme::action(ui, "+  Attach file", false).clicked();
                 if pending {
-                    retry = theme::quiet_action(ui, "Retry queued").clicked();
+                    retry = theme::action(ui, "Retry queued", false).clicked();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     send = ui.add_enabled_ui(can_send, |ui| {
@@ -681,15 +681,30 @@ fn peer_row(
     response
         .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name));
     let painter = ui.painter();
-    if selected || response.hovered() || response.has_focus() {
-        painter.rect_filled(rect, 10, if selected { CARD } else { WELL });
-        if selected || response.has_focus() {
-            painter.rect_filled(
-                Rect::from_min_size(rect.left_center() - vec2(0.0, 13.0), vec2(3.0, 26.0)),
-                2,
-                LAVENDER,
-            );
-        }
+    painter.rect(
+        rect,
+        10,
+        if selected || response.hovered() {
+            CARD
+        } else {
+            WELL
+        },
+        egui::Stroke::new(
+            1.0_f32,
+            if response.has_focus() {
+                LAVENDER
+            } else {
+                theme::LINE
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    if selected {
+        painter.rect_filled(
+            Rect::from_min_size(rect.left_center() - vec2(0.0, 13.0), vec2(3.0, 26.0)),
+            2,
+            LAVENDER,
+        );
     }
     let avatar = rect.left_center() + vec2(25.0, 0.0);
     painter.circle_filled(avatar, 16.0, if selected { ACCENT } else { CARD });
@@ -844,7 +859,7 @@ fn reaction_picker(
                     reaction_button(ui, entry, icons, index, action);
                 }
                 if ui
-                    .small_button("+")
+                    .add(theme::button("+"))
                     .on_hover_text("More reactions")
                     .clicked()
                 {
@@ -875,7 +890,9 @@ fn reaction_button(
     let (emoji, label) = REACTIONS[index];
     let selected = entry.my_reaction.as_deref() == Some(emoji);
     let response = ui.add(
-        egui::Button::image(reaction_image(icons, index, 29.0).alt_text(label)).selected(selected),
+        egui::Button::image(reaction_image(icons, index, 29.0).alt_text(label))
+            .frame(true)
+            .selected(selected),
     );
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)

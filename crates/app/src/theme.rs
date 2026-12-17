@@ -100,8 +100,14 @@ pub fn title(ui: &mut Ui, value: &str) {
     ui.label(strong(value, 17.0, INK));
 }
 
+pub fn button(label: &str) -> egui::Button<'static> {
+    egui::Button::new(strong(label, 13.0, INK))
+        .corner_radius(7)
+        .frame(true)
+}
+
 pub fn action(ui: &mut Ui, label: &str, primary: bool) -> Response {
-    let mut button = egui::Button::new(strong(label, 13.0, INK)).corner_radius(7);
+    let mut button = button(label);
     if primary {
         button = button
             .fill(ACCENT)
@@ -213,10 +219,6 @@ fn resize_edges(ui: &mut Ui, window: Rect) {
             ui.send_viewport_cmd(ViewportCommand::BeginResize(direction));
         }
     }
-}
-
-pub fn quiet_action(ui: &mut Ui, label: &str) -> Response {
-    ui.add(egui::Button::new(strong(label, 12.5, LAVENDER)).frame(false))
 }
 
 pub fn field<'a>(value: &'a mut String, hint: &str) -> egui::TextEdit<'a> {

@@ -123,6 +123,7 @@ enum Dialog {
         name: String,
         texture: TextureHandle,
     },
+    FontLicense,
     Remove(Peer),
     Clear,
 }
@@ -597,7 +598,7 @@ impl App {
         main.horizontal(|ui| {
             theme::title(ui, "Recent activity");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::quiet_action(ui, "View history  →").clicked() {
+                if theme::action(ui, "View history  →", false).clicked() {
                     self.open(Page::History);
                 }
             });
@@ -803,12 +804,12 @@ impl App {
             });
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(self.recipient.is_some(), |ui| {
-                    if theme::quiet_action(ui, "Share clipboard").clicked()
+                    if theme::action(ui, "Share clipboard", false).clicked()
                         && let Some(peer) = self.recipient
                     {
                         self.clipboard_job(Job::Share(peer));
                     }
-                    if theme::quiet_action(ui, "Choose PNG…").clicked()
+                    if theme::action(ui, "Choose PNG…", false).clicked()
                         && let Some(peer) = self.recipient
                     {
                         self.choose_png(ui.ctx(), peer);
@@ -836,11 +837,14 @@ impl App {
                 .width(140.0)
                 .show_ui(ui, |ui| {
                     for peer in &self.view.peers {
-                        ui.selectable_value(
-                            &mut self.recipient,
-                            Some(peer.device.id),
-                            &peer.device.name,
-                        );
+                        let id = Some(peer.device.id);
+                        if ui
+                            .add(theme::button(&peer.device.name).selected(self.recipient == id))
+                            .clicked()
+                        {
+                            self.recipient = id;
+                            ui.close();
+                        }
                     }
                 });
         });
@@ -878,6 +882,7 @@ impl App {
     }
 
     fn history_page(&mut self, ui: &mut Ui) {
+        let mut reset_scroll = false;
         ui.horizontal_wrapped(|ui| {
             for filter in [
                 Filter::All,
@@ -889,23 +894,28 @@ impl App {
                 Filter::Queued,
             ] {
                 if ui
-                    .selectable_value(
-                        &mut self.filter,
-                        filter,
-                        theme::strong(filter.label(), 13.0, INK),
+                    .add_sized(
+                        [91.0, 31.0],
+                        theme::button(filter.label()).selected(self.filter == filter),
                     )
-                    .changed()
-                    && matches!(filter, Filter::Message | Filter::Delivered | Filter::Queued)
+                    .clicked()
+                    && self.filter != filter
                 {
-                    self.history_source = HistorySource::All;
+                    reset_scroll = true;
+                    self.filter = filter;
+                    if matches!(filter, Filter::Message | Filter::Delivered | Filter::Queued) {
+                        self.history_source = HistorySource::All;
+                    }
                 }
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.add_sized(
-                [(ui.available_width() * 0.42).min(350.0), 32.0],
-                theme::field(&mut self.query, "Search clipboard history…").char_limit(128),
-            );
+            reset_scroll |= ui
+                .add_sized(
+                    [(ui.available_width() * 0.42).min(350.0), 32.0],
+                    theme::field(&mut self.query, "Search clipboard history…").char_limit(128),
+                )
+                .changed();
             let source = match self.history_source {
                 HistorySource::All => "All sources",
                 HistorySource::Local => "This device",
@@ -920,17 +930,29 @@ impl App {
             egui::ComboBox::from_id_salt("clipboard-source")
                 .selected_text(shorten(source, 22))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut chosen, HistorySource::All, "All sources");
-                    ui.selectable_value(&mut chosen, HistorySource::Local, "This device");
-                    for peer in &self.view.peers {
-                        ui.selectable_value(
-                            &mut chosen,
+                    let sources = [
+                        (HistorySource::All, "All sources"),
+                        (HistorySource::Local, "This device"),
+                    ]
+                    .into_iter()
+                    .chain(self.view.peers.iter().map(|peer| {
+                        (
                             HistorySource::Peer(peer.device.id),
-                            &peer.device.name,
-                        );
+                            peer.device.name.as_str(),
+                        )
+                    }));
+                    for (source, label) in sources {
+                        if ui
+                            .add(theme::button(label).selected(chosen == source))
+                            .clicked()
+                        {
+                            chosen = source;
+                            ui.close();
+                        }
                     }
                 });
             if chosen != self.history_source {
+                reset_scroll = true;
                 self.history_source = chosen;
                 if chosen != HistorySource::All
                     && !matches!(self.filter, Filter::Text | Filter::Image)
@@ -961,17 +983,26 @@ impl App {
             })
             .cloned()
             .collect();
-        if entries.is_empty() {
-            empty(
-                ui,
-                Icon::History,
-                "No matching items",
-                "Clipboard items shared by your devices appear here.",
-            );
+        let mut history = egui::ScrollArea::vertical()
+            .id_salt("clipboard-results")
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+        if reset_scroll {
+            history = history.vertical_scroll_offset(0.0);
         }
-        for entry in entries {
-            self.history_row(ui, &entry, false);
-        }
+        history.show(ui, |ui| {
+            if entries.is_empty() {
+                empty(
+                    ui,
+                    Icon::History,
+                    "No matching items",
+                    "Clipboard items shared by your devices appear here.",
+                );
+            }
+            for entry in entries {
+                self.history_row(ui, &entry, false);
+            }
+        });
     }
 
     fn history_row(&mut self, ui: &mut Ui, entry: &HistoryEntry, compact: bool) {
@@ -988,21 +1019,16 @@ impl App {
                     };
                     item_icon(ui, kind_icon(entry.kind), accent);
                     let available = ui.available_width();
+                    let reserved = 28.0
+                        + 77.0
+                        + 73.0
+                        + if compact { 0.0 } else { 28.0 + 58.0 }
+                        + ui.spacing().item_spacing.x * if compact { 3.0 } else { 5.0 };
                     ui.vertical(|ui| {
-                        ui.set_max_width(
-                            (available - if compact { 145.0 } else { 229.0 }).max(80.0),
+                        ui.set_width((available - reserved).max(80.0));
+                        ui.add(
+                            egui::Label::new(theme::strong(&entry.preview, 13.5, INK)).truncate(),
                         );
-                        let label = shorten(&entry.preview, if compact { 77 } else { 144 });
-                        if ui
-                            .add(
-                                egui::Button::new(theme::strong(label, 13.5, INK))
-                                    .frame(false)
-                                    .truncate(),
-                            )
-                            .clicked()
-                        {
-                            self.show_item(ui.ctx(), entry);
-                        }
                         let subtitle = activity_label(entry);
                         ui.add(egui::Label::new(theme::text(subtitle, 11.5, MUTED)).truncate());
                     });
@@ -1010,28 +1036,47 @@ impl App {
                         if theme::icon_button(ui, Icon::Copy, "Copy item", 28.0, false).clicked() {
                             self.clipboard_job(Job::CopyItem(entry.row));
                         }
-                        if !compact
-                            && entry.state == TransferState::Queued
-                            && theme::icon_button(
-                                ui,
-                                Icon::Close,
-                                "Cancel queued transfer",
-                                28.0,
-                                false,
-                            )
+                        if ui
+                            .add_sized([77.0, 30.0], theme::button("Preview"))
                             .clicked()
                         {
-                            self.report(self.store.cancel(entry.row), "Transfer cancelled");
+                            self.show_item(ui.ctx(), entry);
                         }
                         if !compact {
-                            ui.label(theme::text(format_bytes(entry.size), 11.5, QUIET));
+                            if entry.state == TransferState::Queued {
+                                if theme::icon_button(
+                                    ui,
+                                    Icon::Close,
+                                    "Cancel queued transfer",
+                                    28.0,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    self.report(self.store.cancel(entry.row), "Transfer cancelled");
+                                }
+                            } else {
+                                ui.allocate_space(vec2(28.0, 28.0));
+                            }
+                            ui.add_sized(
+                                [58.0, 20.0],
+                                egui::Label::new(theme::text(
+                                    format_bytes(entry.size),
+                                    11.5,
+                                    QUIET,
+                                ))
+                                .truncate(),
+                            );
                         }
                         let (label, color) = match entry.state {
                             TransferState::Queued => ("Queued".into(), AMBER),
                             TransferState::Cancelled => ("Cancelled".into(), QUIET),
                             _ => (elapsed(entry.at), MUTED),
                         };
-                        let response = ui.label(theme::text(label, 11.5, color));
+                        let response = ui.add_sized(
+                            [73.0, 20.0],
+                            egui::Label::new(theme::text(label, 11.5, color)).truncate(),
+                        );
                         if let Some(error) = &entry.last_error {
                             response.on_hover_text(error);
                         }
@@ -1135,7 +1180,7 @@ impl App {
                     ));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::quiet_action(ui, "Remove").clicked() {
+                    if theme::action(ui, "Remove", false).clicked() {
                         self.dialog = Some(Dialog::Remove(peer.clone()));
                     }
                     ui.add_space(8.0);
@@ -1160,7 +1205,7 @@ impl App {
                     ui.checkbox(&mut send, "Send my new copies");
                 }
                 ui.checkbox(&mut apply, "Apply received copies");
-                if theme::quiet_action(ui, "Clipboard history").clicked() {
+                if theme::action(ui, "Clipboard history", false).clicked() {
                     self.filtered(Filter::Clips);
                     self.history_source = HistorySource::Peer(peer.device.id);
                 }
@@ -1334,7 +1379,10 @@ impl App {
             if pages > 1 {
                 for page in 0..pages {
                     if ui
-                        .selectable_label(page == self.check_page, (page + 1).to_string())
+                        .add(
+                            theme::button(&(page + 1).to_string())
+                                .selected(page == self.check_page),
+                        )
                         .on_hover_text(format!("Connection checks page {}", page + 1))
                         .clicked()
                     {
@@ -1413,7 +1461,7 @@ impl App {
                         if interface.virtual_adapter {
                             ui.label(theme::text("VPN / virtual", 11.0, QUIET));
                         }
-                        if theme::quiet_action(ui, "Copy address").clicked() {
+                        if theme::action(ui, "Copy address", false).clicked() {
                             copy = Some(address.to_string());
                         }
                     });
@@ -1514,13 +1562,9 @@ impl App {
                 self.dialog = Some(Dialog::Clear);
             }
         });
-        ui.collapsing("Montserrat font license", |ui| {
-            ui.label(theme::text(
-                include_str!("../../../src/fonts/Montserrat/OFL.txt"),
-                12.5,
-                MUTED,
-            ));
-        });
+        if theme::action(ui, "Montserrat font license", false).clicked() {
+            self.dialog = Some(Dialog::FontLicense);
+        }
     }
 
     fn pair_with(&mut self, addresses: Vec<SocketAddr>, device: Option<Uuid>) {
@@ -1648,7 +1692,7 @@ impl App {
         ui.horizontal(|ui| {
             theme::title(ui, "Nearby");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::quiet_action(ui, "Search subnet").clicked() {
+                if theme::action(ui, "Search subnet", false).clicked() {
                     self.report(
                         self.lan.scan_subnet(),
                         "Searching this subnet for N4TSUCLIP",
@@ -1677,11 +1721,12 @@ impl App {
             Dialog::Pair => "pair",
             Dialog::Preview { .. } => "preview",
             Dialog::AttachmentImage { .. } => "attachment-image",
+            Dialog::FontLicense => "font-license",
             Dialog::Remove(_) => "remove",
             Dialog::Clear => "clear",
         };
         let response = egui::Modal::new(egui::Id::new(id)).frame(theme::card(PANEL, 19)).show(ctx, |ui| {
-            ui.set_width(if matches!(id, "preview" | "attachment-image") { 550.0 } else { 455.0 });
+            ui.set_width(if matches!(id, "preview" | "attachment-image" | "font-license") { 550.0 } else { 455.0 });
             match &mut dialog {
                 Dialog::Pair => self.pair_dialog(ui),
                 Dialog::Preview { entry, body } => {
@@ -1714,6 +1759,17 @@ impl App {
                         if theme::action(ui, "Download", false).clicked() {
                             self.save_attachment(ui.ctx(), *row, name);
                         }
+                    });
+                    close
+                }
+                Dialog::FontLicense => {
+                    let close = dialog_heading(ui, "Montserrat font license");
+                    egui::ScrollArea::vertical().max_height(365.0).show(ui, |ui| {
+                        ui.label(theme::text(
+                            include_str!("../../../src/fonts/Montserrat/OFL.txt"),
+                            12.5,
+                            MUTED,
+                        ));
                     });
                     close
                 }
@@ -1830,6 +1886,10 @@ impl App {
                     self.conversations_page(&mut content_ui, space.y);
                     return;
                 }
+                if self.page == Page::History {
+                    self.history_page(&mut content_ui);
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt(self.page.label())
                     .max_height(space.y)
@@ -1838,8 +1898,7 @@ impl App {
                         ui.set_min_width(ui.available_width());
                         match self.page {
                             Page::Overview => self.overview(ui),
-                            Page::History => self.history_page(ui),
-                            Page::Conversations => {}
+                            Page::Conversations | Page::History => {}
                             Page::Devices => self.devices_page(ui),
                             Page::Diagnostics => self.diagnostics(ui),
                             Page::Settings => self.settings_page(ui),
