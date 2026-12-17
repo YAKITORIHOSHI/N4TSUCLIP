@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
@@ -18,11 +18,15 @@ use uuid::Uuid;
 use crate::desktop::{DesktopEvent, Notifier, signal};
 
 type Fingerprint = (Kind, [u8; 32]);
+#[cfg(target_os = "linux")]
+const GNOME_FILES: &str = "x-special/gnome-copied-files";
 
 pub enum Job {
     CopyItem(i64),
     CopyText(String),
+    CopyAttachmentImage(i64),
     Share(Uuid),
+    ShareImage(Uuid),
 }
 
 #[derive(Clone)]
@@ -109,9 +113,15 @@ impl ClipboardAgent {
                     }
                 }
                 if Instant::now() >= next_poll {
-                    let issue = state.poll(&store, settings.is_some_and(|settings| settings.sync)).err().map(|error| error.to_string());
+                    let mode = settings.filter(|settings| settings.sync).map(|settings| settings.share_all);
+                    let issue = state.poll(&store, mode).err().map(|error| error.to_string());
                     if state.backend.is_some() {
-                        agent_status.lock().expect("clipboard status").issue = issue;
+                        agent_status.lock().expect("clipboard status").issue = issue.clone();
+                    }
+                    if let Some(issue) = issue {
+                        state.report_issue(&ui, &ctx, issue);
+                    } else {
+                        state.last_issue = None;
                     }
                     next_poll = Instant::now() + Duration::from_millis(650);
                 }
@@ -122,9 +132,25 @@ impl ClipboardAgent {
                     Ok(Job::CopyText(value)) => {
                         feedback(&ui, &ctx, Item::text(Kind::Text, value).and_then(|item| state.write(&item)), "Copied to clipboard");
                     }
+                    Ok(Job::CopyAttachmentImage(row)) => {
+                        let result = store.item(row).and_then(|file| {
+                            ensure!(file.kind() == Kind::File, "Attachment is unavailable");
+                            state.write(&Item::png(file.data().to_vec())?)
+                        });
+                        feedback(&ui, &ctx, result, "Image copied to clipboard");
+                    }
                     Ok(Job::Share(peer)) => {
                         let result = state.read_for_share().and_then(|item| store.queue(peer, &item)).map(|_| ());
                         feedback(&ui, &ctx, result, "Clipboard item queued");
+                    }
+                    Ok(Job::ShareImage(peer)) => {
+                        let result = state.read_for_share().and_then(|item| {
+                            ensure!(item.kind() == Kind::Image, "Copy an image first");
+                            let file = Item::file("clipboard.png", item.data().to_vec())?;
+                            store.queue(peer, &file)?;
+                            Ok(())
+                        });
+                        feedback(&ui, &ctx, result, "Clipboard image queued");
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -183,12 +209,29 @@ enum Snapshot {
     Empty,
     Sensitive,
     Content(Clip),
+    File(PathBuf),
+}
+
+#[derive(PartialEq, Eq)]
+enum ClipboardValue {
+    Content(Fingerprint),
+    File(PathBuf),
+}
+
+impl Snapshot {
+    fn value(&self) -> Option<ClipboardValue> {
+        match self {
+            Self::Content(clip) => Some(ClipboardValue::Content(clip.fingerprint())),
+            Self::File(path) => Some(ClipboardValue::File(path.clone())),
+            Self::Empty | Self::Sensitive => None,
+        }
+    }
 }
 
 trait ClipboardBackend {
     fn label(&self) -> &'static str;
     fn sequence(&self) -> Option<u64>;
-    fn read(&self) -> Result<Snapshot>;
+    fn read(&self, include_files: bool) -> Result<Snapshot>;
     fn write(&self, item: &Item) -> Result<()>;
 }
 
@@ -237,6 +280,22 @@ impl SystemClipboard {
             )
         }))
     }
+
+    #[cfg(target_os = "linux")]
+    fn read_file_selection(&self, gnome: bool) -> Result<Option<PathBuf>> {
+        let format = if gnome { GNOME_FILES } else { "text/uri-list" };
+        let bytes = clipboard_result(self.clipboard.get_buffer(format))?;
+        Ok(parse_file_selection(std::str::from_utf8(&bytes)?, gnome))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_file_selection(&self, _: bool) -> Result<Option<PathBuf>> {
+        let files = clipboard_result(self.clipboard.get_files())?;
+        Ok(match files.as_slice() {
+            [path] if Path::new(path).is_absolute() => Some(PathBuf::from(path)),
+            _ => None,
+        })
+    }
 }
 
 impl ClipboardBackend for SystemClipboard {
@@ -281,7 +340,7 @@ impl ClipboardBackend for SystemClipboard {
         }
     }
 
-    fn read(&self) -> Result<Snapshot> {
+    fn read(&self, include_files: bool) -> Result<Snapshot> {
         let sequence = self.sequence();
         #[cfg(target_os = "windows")]
         ensure!(
@@ -289,15 +348,24 @@ impl ClipboardBackend for SystemClipboard {
             "Windows clipboard access is unavailable"
         );
 
-        let png = self.clipboard.has(ContentFormat::Image);
-        let text = self.clipboard.has(ContentFormat::Text);
-        if !png && !text {
+        #[cfg(target_os = "linux")]
+        let gnome_files =
+            include_files && self.clipboard.has(ContentFormat::Other(GNOME_FILES.into()));
+        #[cfg(not(target_os = "linux"))]
+        let gnome_files = false;
+        let files = include_files && (gnome_files || self.clipboard.has(ContentFormat::Files));
+        let png = !files && self.clipboard.has(ContentFormat::Image);
+        let text = !files && !png && self.clipboard.has(ContentFormat::Text);
+        if !files && !png && !text {
             return Ok(Snapshot::Empty);
         }
         if self.sensitive()? {
             return Ok(Snapshot::Sensitive);
         }
-        let clip = if png {
+        let snapshot = if files {
+            self.read_file_selection(gnome_files)?
+                .map_or(Snapshot::Empty, Snapshot::File)
+        } else if png {
             #[cfg(target_os = "linux")]
             let bytes = clipboard_result(self.clipboard.get_buffer("image/png"))?;
             #[cfg(not(target_os = "linux"))]
@@ -311,26 +379,26 @@ impl ClipboardBackend for SystemClipboard {
                 clipboard_result(image.to_png())?.get_bytes().to_vec()
             };
             ensure!(bytes.len() <= MAX_IMAGE_BYTES, "PNG exceeds 20 MiB");
-            Clip {
+            Snapshot::Content(Clip {
                 kind: Kind::Image,
                 bytes,
-            }
+            })
         } else {
             let text = clipboard_result(self.clipboard.get_text())?;
             ensure!(text.len() <= MAX_TEXT_BYTES, "Clipboard text exceeds 1 MiB");
             if text.is_empty() {
                 return Ok(Snapshot::Empty);
             }
-            Clip {
+            Snapshot::Content(Clip {
                 kind: Kind::Text,
                 bytes: text.into_bytes(),
-            }
+            })
         };
         ensure!(
             sequence == self.sequence() && !self.sensitive()?,
             "Clipboard changed while it was being read"
         );
-        Ok(Snapshot::Content(clip))
+        Ok(snapshot)
     }
 
     fn write(&self, item: &Item) -> Result<()> {
@@ -358,6 +426,31 @@ impl ClipboardBackend for SystemClipboard {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn parse_file_selection(selection: &str, gnome: bool) -> Option<PathBuf> {
+    let mut lines = selection
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    if gnome && !matches!(lines.next(), Some("copy" | "cut")) {
+        return None;
+    }
+    let url = url::Url::parse(lines.next()?).ok()?;
+    if lines.next().is_some()
+        || url.scheme() != "file"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    url.to_file_path().ok()
+}
+
+fn is_shareable_file(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| Item::can_broadcast_file(&name.to_string_lossy()))
+        && path.is_file()
+}
+
 #[cfg(target_os = "windows")]
 fn register_format(name: &str) -> Result<u32> {
     use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
@@ -374,58 +467,78 @@ fn clipboard_result<T>(result: clipboard_rs::Result<T>) -> Result<T> {
 
 struct Watcher {
     backend: Option<SystemClipboard>,
-    tracking: bool,
+    mode: Option<bool>,
     last_sequence: Option<u64>,
-    last_seen: Option<Fingerprint>,
+    last_seen: Option<ClipboardValue>,
+    last_issue: Option<String>,
 }
 
 impl Watcher {
     fn new() -> Self {
         Self {
             backend: None,
-            tracking: false,
+            mode: None,
             last_sequence: None,
             last_seen: None,
+            last_issue: None,
         }
     }
 
-    fn poll(&mut self, store: &Store, enabled: bool) -> Result<()> {
-        if !enabled {
-            self.tracking = false;
+    fn poll(&mut self, store: &Store, mode: Option<bool>) -> Result<()> {
+        let Some(share_all) = mode else {
+            self.mode = None;
             self.last_sequence = None;
             self.last_seen = None;
             return Ok(());
-        }
+        };
         let Some(backend) = &self.backend else {
             return Ok(());
         };
         let before = backend.sequence();
-        if self.tracking && before.is_some() && before == self.last_sequence {
+        if self.mode == mode && before.is_some() && before == self.last_sequence {
             return Ok(());
         }
-        let snapshot = backend.read()?;
+        let snapshot = backend.read(share_all)?;
         if before != backend.sequence() {
             return Ok(());
         }
-        if let Snapshot::Content(clip) = snapshot {
-            let fingerprint = clip.fingerprint();
-            if self.tracking && Some(fingerprint) != self.last_seen {
-                let item = clip.item()?;
-                let (_, skipped) = store.capture(&item)?;
-                self.last_seen = Some(fingerprint);
-                self.last_sequence = before;
-                ensure!(
-                    skipped == 0,
-                    "Outbox full · {skipped} device(s) missed the latest clipboard change"
-                );
-            }
-            self.last_seen = Some(fingerprint);
-        } else {
-            self.last_seen = None;
-        }
-        self.tracking = true;
+        let value = snapshot.value();
+        let changed = self.mode == mode && self.last_seen != value;
+        self.last_seen = value;
+        self.mode = mode;
         self.last_sequence = before;
+        if !changed {
+            return Ok(());
+        }
+        let item = match snapshot {
+            Snapshot::Content(clip) => clip.item()?,
+            Snapshot::File(path) if is_shareable_file(&path) => {
+                let item = Item::read_file(&path)?;
+                if before != backend.sequence() || backend.sensitive()? {
+                    return Ok(());
+                }
+                item
+            }
+            _ => return Ok(()),
+        };
+        let (_, skipped) = store.capture_if_mode(&item, mode)?;
+        ensure!(
+            skipped == 0,
+            "Outbox full · {skipped} device(s) missed the latest clipboard change"
+        );
         Ok(())
+    }
+
+    fn report_issue(
+        &mut self,
+        ui: &mpsc::Sender<DesktopEvent>,
+        ctx: &egui::Context,
+        issue: String,
+    ) {
+        if self.last_issue.as_ref() != Some(&issue) {
+            signal(ui, ctx, DesktopEvent::Feedback(issue.clone(), true));
+            self.last_issue = Some(issue);
+        }
     }
 
     fn write(&mut self, item: &Item) -> Result<()> {
@@ -439,7 +552,7 @@ impl Watcher {
         } else {
             item.kind()
         };
-        self.last_seen = Some((kind, item.digest()));
+        self.last_seen = Some(ClipboardValue::Content((kind, item.digest())));
         self.last_sequence = backend.sequence();
         Ok(())
     }
@@ -449,10 +562,45 @@ impl Watcher {
             .backend
             .as_ref()
             .context("Clipboard access is unavailable")?;
-        match backend.read()? {
+        match backend.read(false)? {
             Snapshot::Content(clip) => clip.item(),
             Snapshot::Sensitive => bail!("This item is marked as sensitive and was skipped"),
-            Snapshot::Empty => bail!("Copy text or a PNG image first"),
+            Snapshot::Empty | Snapshot::File(_) => bail!("Copy text or a PNG image first"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_file_filter_skips_folders_and_zip_names() -> Result<()> {
+        let path = tempfile::tempdir()?;
+        let document = path.path().join("regular.docx");
+        let zip = path.path().join("archive.ZIP");
+        std::fs::write(&document, b"regular file")?;
+        std::fs::write(&zip, b"zip file")?;
+        assert!(is_shareable_file(&document));
+        assert!(!is_shareable_file(&zip));
+        assert!(!is_shareable_file(path.path()));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parses_one_local_file_from_linux_clipboard_formats() {
+        let expected = Some(PathBuf::from("/tmp/file with spaces.txt"));
+        assert_eq!(
+            parse_file_selection("copy\nfile:///tmp/file%20with%20spaces.txt\n", true),
+            expected
+        );
+        assert_eq!(
+            parse_file_selection("# files\r\nfile:///tmp/file%20with%20spaces.txt\r\n", false),
+            expected
+        );
+        assert!(parse_file_selection("file:///tmp/a\nfile:///tmp/b", false).is_none());
+        assert!(parse_file_selection("file://other-host/tmp/a", false).is_none());
+        assert!(parse_file_selection("https://example.invalid/tmp/a", false).is_none());
     }
 }

@@ -1,8 +1,7 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    io::{Read, Write},
-    path::PathBuf,
+    io::Write,
+    path::{Path, PathBuf},
     sync::Arc,
     thread,
 };
@@ -10,13 +9,12 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, Align, Layout, Ui};
 use n4tsuclip_core::{
-    ConversationContent, ConversationEntry, Item, Kind, MAX_FILE_BYTES, MAX_TEXT_BYTES, Peer,
-    Store, TransferState,
+    ConversationContent, ConversationEntry, Item, Kind, MAX_TEXT_BYTES, Peer, Store, TransferState,
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-use super::{App, Job, desktop, elapsed, format_bytes, theme};
+use super::{App, Dialog, Job, desktop, elapsed, format_bytes, image_texture, theme};
 use crate::{
     desktop::DesktopEvent,
     theme::{AMBER, CARD, GREEN, INK, LAVENDER, MUTED, QUIET, RED, WELL},
@@ -185,6 +183,8 @@ impl App {
         });
         ui.separator();
         let mut download = None;
+        let mut preview = None;
+        let mut cancel = None;
         egui::ScrollArea::vertical()
             .id_salt(("conversation-log", peer))
             .max_height(history_height)
@@ -225,6 +225,13 @@ impl App {
                                     ui.label(theme::strong(name, 14.0, INK));
                                     ui.horizontal(|ui| {
                                         ui.label(theme::text(format_bytes(*size), 12.0, MUTED));
+                                        if Path::new(name)
+                                            .extension()
+                                            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                                            && theme::quiet_action(ui, "View image").clicked()
+                                        {
+                                            preview = Some((entry.row, name.clone()));
+                                        }
                                         if theme::quiet_action(ui, "Save as…").clicked() {
                                             download = Some((entry.row, name.clone()));
                                         }
@@ -245,12 +252,33 @@ impl App {
                             if let Some(error) = &entry.last_error {
                                 ui.label(theme::text(error, 12.0, AMBER));
                             }
+                            if entry.state == TransferState::Queued
+                                && theme::quiet_action(ui, "Cancel transfer").clicked()
+                            {
+                                cancel = Some(entry.row);
+                            }
                         });
                     });
                 }
             });
+        if let Some((row, name)) = preview {
+            let result = self.store.item(row).and_then(|item| {
+                ensure!(item.kind() == Kind::File, "Attachment is unavailable");
+                image_texture(ui.ctx(), format!("attachment-{row}"), item.data())
+            });
+            match result {
+                Ok(texture) => self.dialog = Some(Dialog::AttachmentImage { row, name, texture }),
+                Err(error) => self.toast(error.to_string(), true),
+            }
+        }
         if let Some((row, name)) = download {
             self.save_attachment(ui.ctx(), row, &name);
+        }
+        if let Some(row) = cancel {
+            let result = self.store.cancel(row);
+            self.conversations.dirty = true;
+            self.lan.wake_outbox();
+            self.report(result, "Transfer cancelled");
         }
 
         ui.separator();
@@ -265,6 +293,9 @@ impl App {
         ui.horizontal(|ui| {
             if theme::quiet_action(ui, "Attach file…").clicked() {
                 self.choose_attachment(ui.ctx(), peer);
+            }
+            if theme::quiet_action(ui, "Send clipboard image").clicked() {
+                self.clipboard_job(Job::ShareImage(peer));
             }
             if self
                 .conversations
@@ -311,24 +342,9 @@ impl App {
             else {
                 return;
             };
-            let result = (|| {
-                let name = path
-                    .file_name()
-                    .context("Choose a file with a name")?
-                    .to_string_lossy();
-                let metadata = fs::metadata(&path)?;
-                ensure!(metadata.is_file(), "Choose a regular file");
-                ensure!(
-                    metadata.len() <= MAX_FILE_BYTES as u64,
-                    "File exceeds 64 MiB"
-                );
-                let mut bytes = Vec::new();
-                File::open(&path)?
-                    .take(MAX_FILE_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)?;
-                store.queue(peer, &Item::file(&name, bytes)?)?;
-                Ok(())
-            })();
+            let result = Item::read_file(&path)
+                .and_then(|item| store.queue(peer, &item))
+                .map(|_| ());
             feedback(&ctx, &events, result, "File queued");
         });
     }

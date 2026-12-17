@@ -10,6 +10,7 @@ use eframe::egui;
 
 pub const APP_NAME: &str = "N4TSUCLIP";
 pub const APP_ID: &str = "com.natsuki.n4tsuclip";
+const APP_ICON: &[u8] = include_bytes!("../assets/n4tsuclip.png");
 
 pub enum DesktopEvent {
     Feedback(String, bool),
@@ -121,6 +122,57 @@ pub fn auto_launch(extra_args: &[String]) -> Result<autostart::Entry> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn register_launcher() -> Result<()> {
+    let directories = directories::BaseDirs::new().context("Locate the XDG data directory")?;
+    let data = directories.data_dir();
+    let launcher = data.join("applications").join(format!("{APP_ID}.desktop"));
+    const MANAGED: &str = "X-N4TSUCLIP-Managed=true";
+    match fs::read_to_string(&launcher) {
+        Ok(existing) if !existing.lines().any(|line| line == MANAGED) => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let icon = data
+        .join("icons/hicolor/64x64/apps")
+        .join(format!("{APP_ID}.png"));
+    let icon_path = icon
+        .to_str()
+        .context("Icon path is not Unicode")?
+        .replace('\\', r"\\")
+        .replace('\n', r"\n")
+        .replace('\r', r"\r");
+    let executable = std::env::current_exe()?;
+    let command = autostart::quote_argument(
+        executable
+            .to_str()
+            .context("Executable path is not Unicode")?,
+    );
+    let content = format!(
+        "[Desktop Entry]\nType=Application\nName={APP_NAME}\nExec={command}\nIcon={icon_path}\nStartupWMClass={APP_ID}\nTerminal=false\nCategories=Utility;\n{MANAGED}\n"
+    );
+    write_launcher_file(&icon, APP_ICON)?;
+    write_launcher_file(&launcher, content.as_bytes())
+}
+
+#[cfg(target_os = "linux")]
+fn write_launcher_file(path: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    if fs::read(path).is_ok_and(|saved| saved == content) {
+        return Ok(());
+    }
+    let parent = path.parent().context("Locate the launcher directory")?;
+    fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(content)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 mod autostart {
     use std::{
         io::{ErrorKind, Write},
@@ -194,7 +246,7 @@ mod autostart {
         }
     }
 
-    fn quote_argument(argument: &str) -> String {
+    pub(super) fn quote_argument(argument: &str) -> String {
         let mut quoted = String::from("\"");
         for ch in argument.chars() {
             match ch {
@@ -240,29 +292,10 @@ impl Notifier {
 }
 
 pub fn icon_pixels() -> Vec<u8> {
-    let mut data = vec![0; 64 * 64 * 4];
-    for y in 0..64_i32 {
-        for x in 0..64_i32 {
-            let dx = (x - x.clamp(13, 50)).abs();
-            let dy = (y - y.clamp(13, 50)).abs();
-            if dx * dx + dy * dy > 12 * 12 {
-                continue;
-            }
-            let cell = (y as usize * 64 + x as usize) * 4;
-            let outline = (18..46).contains(&x)
-                && (21..49).contains(&y)
-                && (x <= 20 || x >= 43 || y >= 46 || y <= 23);
-            let tab = (24..40).contains(&x) && (16..27).contains(&y);
-            let lines = (25..39).contains(&x) && ((32..35).contains(&y) || (39..42).contains(&y));
-            let color = if outline || tab || lines {
-                [241, 239, 255, 255]
-            } else {
-                [116, 109, 220, 255]
-            };
-            data[cell..cell + 4].copy_from_slice(&color);
-        }
-    }
-    data
+    n4tsuclip_core::decode_png(APP_ICON)
+        .expect("embedded N4TSUCLIP icon")
+        .into_rgba8()
+        .into_raw()
 }
 
 #[cfg(target_os = "linux")]

@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{net::UdpSocket, time};
 use uuid::Uuid;
 
-use crate::{Device, Store, lan::DEFAULT_PORT};
+use crate::{Device, Store, endpoint::usable_ip, lan::DEFAULT_PORT};
 
 const SERVICE: &str = "_n4tsuclip._tcp.local.";
 const MAGIC: &[u8] = b"N4TSUCLIP/1 ";
@@ -22,18 +22,22 @@ const MAX_CANDIDATES: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interface {
     pub name: String,
-    pub address: Ipv4Addr,
+    pub address: IpAddr,
     pub prefix: u8,
     pub preferred: bool,
+    pub virtual_adapter: bool,
     broadcast: Option<Ipv4Addr>,
 }
 
 impl Interface {
     fn contains(&self, address: Ipv4Addr) -> bool {
+        let IpAddr::V4(local) = self.address else {
+            return false;
+        };
         let mask = u32::MAX
             .checked_shl(32 - u32::from(self.prefix))
             .unwrap_or(0);
-        u32::from(address) & mask == u32::from(self.address) & mask
+        u32::from(address) & mask == u32::from(local) & mask
     }
 }
 
@@ -57,11 +61,11 @@ impl DiscoveryMethod {
 #[derive(Clone, Debug)]
 pub struct NearbyDevice {
     pub device: Device,
-    pub addresses: Vec<SocketAddrV4>,
+    pub addresses: Vec<SocketAddr>,
     pub methods: BTreeSet<DiscoveryMethod>,
 }
 
-type Sightings = BTreeMap<SocketAddrV4, (Instant, BTreeSet<DiscoveryMethod>)>;
+type Sightings = BTreeMap<SocketAddr, (Instant, BTreeSet<DiscoveryMethod>)>;
 
 struct Observation {
     device: Device,
@@ -89,11 +93,11 @@ impl Discovery {
         }
     }
 
-    fn observe(&self, device: Device, address: SocketAddrV4, method: DiscoveryMethod) {
+    fn observe(&self, device: Device, address: SocketAddr, method: DiscoveryMethod) {
         if device.id == self.own_id
             || !device.valid()
             || address.port() == 0
-            || !self.local(*address.ip())
+            || !self.allows(address.ip())
         {
             return;
         }
@@ -141,7 +145,7 @@ impl Discovery {
         devices
     }
 
-    pub(crate) fn candidates(&self, id: Uuid) -> Vec<SocketAddrV4> {
+    pub(crate) fn candidates(&self, id: Uuid) -> Vec<SocketAddr> {
         let mut nearby = self.nearby.lock().expect("nearby devices");
         prune(&mut nearby);
         nearby
@@ -149,15 +153,19 @@ impl Discovery {
             .map_or_else(Vec::new, |entry| entry.addresses.keys().copied().collect())
     }
 
-    pub(crate) fn local(&self, address: Ipv4Addr) -> bool {
-        if address.is_unspecified() || address.is_broadcast() || address.is_multicast() {
+    pub(crate) fn allows(&self, address: IpAddr) -> bool {
+        if !usable_ip(address) {
             return false;
         }
+        let IpAddr::V4(address) = address else {
+            return matches!(address, IpAddr::V6(ip) if ip.is_loopback() || ip.is_unique_local());
+        };
         let links = self.links.lock().expect("interfaces");
         if links.iter().any(|link| link.broadcast == Some(address)) {
             return false;
         }
         address.is_private()
+            || matches!(address.octets(), [100, 64..=127, _, _])
             || address.is_link_local()
             || address.is_loopback()
             || links.iter().any(|link| link.contains(address))
@@ -188,6 +196,7 @@ impl Discovery {
                 _ = tick.tick() => {
                     let Ok(device) = store.device() else { continue };
                     let addresses = self.links.lock().expect("interfaces").iter()
+                        .filter(|iface| iface.address.is_ipv4() && iface.broadcast.is_some())
                         .map(|iface| iface.address.to_string()).collect::<Vec<_>>().join(",");
                     if addresses.is_empty() {
                         if previous.take().is_some() {
@@ -226,7 +235,7 @@ impl Discovery {
                             let platform = service.get_property_val_str("os").unwrap_or("Unknown");
                             let device = Device { id, name: name.to_owned(), platform: platform.to_owned() };
                             for address in service.get_addresses_v4() {
-                                self.observe(device.clone(), SocketAddrV4::new(address, service.get_port()), DiscoveryMethod::Mdns);
+                                self.observe(device.clone(), SocketAddrV4::new(address, service.get_port()).into(), DiscoveryMethod::Mdns);
                             }
                         }
                         Ok(_) => {}
@@ -267,7 +276,7 @@ impl Discovery {
                 }
                 result = socket.recv_from(&mut buffer) => {
                     let Ok((length, SocketAddr::V4(from))) = result else { continue };
-                    if length > 512 || !self.local(*from.ip()) { continue; }
+                    if length > 512 || !self.allows(IpAddr::V4(*from.ip())) { continue; }
                     let Some(body) = buffer[..length].strip_prefix(MAGIC) else { continue };
                     let Ok(beacon) = serde_json::from_slice::<Beacon>(body) else { continue };
                     if beacon.device.id == self.own_id || !beacon.device.valid() || beacon.port == 0 { continue; }
@@ -275,7 +284,7 @@ impl Discovery {
                         Mode::Broadcast => DiscoveryMethod::Broadcast,
                         Mode::Search | Mode::Reply => DiscoveryMethod::Subnet,
                     };
-                    self.observe(beacon.device, SocketAddrV4::new(*from.ip(), beacon.port), method);
+                    self.observe(beacon.device, SocketAddrV4::new(*from.ip(), beacon.port).into(), method);
                     if beacon.mode == Mode::Search
                         && last_reply.elapsed() >= Duration::from_millis(40)
                         && let Ok(device) = store.device()
@@ -322,34 +331,51 @@ pub(crate) fn interfaces() -> Vec<Interface> {
         .into_iter()
         .filter(|interface| !interface.is_loopback() && interface.is_oper_up())
         .filter_map(|interface| {
-            let IfAddr::V4(address) = interface.addr else {
-                return None;
+            let (address, prefix, broadcast) = match interface.addr {
+                IfAddr::V4(link) if !link.ip.is_unspecified() && link.prefixlen > 0 => (
+                    IpAddr::V4(link.ip),
+                    link.prefixlen,
+                    link.broadcast
+                        .filter(|_| link.prefixlen < 31 && !interface.is_p2p),
+                ),
+                IfAddr::V6(link) if link.ip.is_unique_local() && link.prefixlen > 0 => {
+                    (IpAddr::V6(link.ip), link.prefixlen, None)
+                }
+                _ => return None,
             };
-            if address.ip.is_unspecified() || address.prefixlen == 0 {
-                return None;
-            }
             let name = interface.name;
             let lower = name.to_ascii_lowercase();
-            let virtual_adapter = [
-                "docker",
-                "veth",
-                "virbr",
-                "vbox",
-                "vmnet",
-                "tailscale",
-                "utun",
-                "tun",
-                "wsl",
-                "vethernet",
-            ]
-            .iter()
-            .any(|prefix| lower.contains(prefix));
+            let virtual_adapter = interface.is_p2p
+                || lower.starts_with("wg")
+                || lower.starts_with("zt")
+                || [
+                    "docker",
+                    "veth",
+                    "virbr",
+                    "vbox",
+                    "vmnet",
+                    "tailscale",
+                    "utun",
+                    "tun",
+                    "wsl",
+                    "vethernet",
+                    "wireguard",
+                    "zerotier",
+                    "vpn",
+                    "hamachi",
+                    "radmin",
+                    "nebula",
+                ]
+                .iter()
+                .any(|prefix| lower.contains(prefix));
             Some(Interface {
                 name,
-                address: address.ip,
-                prefix: address.prefixlen,
-                broadcast: address.broadcast,
-                preferred: !virtual_adapter && !address.ip.is_link_local(),
+                address,
+                prefix,
+                broadcast,
+                virtual_adapter,
+                preferred: !virtual_adapter
+                    && matches!(address, IpAddr::V4(ip) if !ip.is_link_local()),
             })
         })
         .collect();
@@ -368,11 +394,14 @@ fn scan_targets(interfaces: &[Interface]) -> BTreeSet<Ipv4Addr> {
         let mask = u32::MAX
             .checked_shl(32 - u32::from(iface.prefix.max(24)))
             .unwrap_or(0);
-        let network = u32::from(iface.address) & mask;
+        let IpAddr::V4(address) = iface.address else {
+            continue;
+        };
+        let network = u32::from(address) & mask;
         let broadcast = network | !mask;
         for value in network.saturating_add(1)..broadcast {
             let target = Ipv4Addr::from(value);
-            if !local_addresses.contains(&target) {
+            if !local_addresses.contains(&IpAddr::V4(target)) {
                 targets.insert(target);
             }
             if targets.len() >= 600 {
@@ -390,6 +419,35 @@ fn prune(nearby: &mut HashMap<Uuid, Observation>) {
             .retain(|_, (last_seen, _)| last_seen.elapsed() < DISCOVERY_TTL);
         !entry.addresses.is_empty()
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permits_private_and_vpn_routes() {
+        let discovery = Discovery::new(Uuid::nil());
+        discovery.links.lock().unwrap().clear();
+        for address in [
+            "192.168.18.42",
+            "100.64.0.1",
+            "100.127.255.254",
+            "fd7a:115c:a1e0::1",
+            "::1",
+        ] {
+            assert!(discovery.allows(address.parse().unwrap()), "{address}");
+        }
+        for address in [
+            "100.63.255.255",
+            "100.128.0.1",
+            "255.255.255.255",
+            "ff02::1",
+            "::",
+        ] {
+            assert!(!discovery.allows(address.parse().unwrap()), "{address}");
+        }
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]

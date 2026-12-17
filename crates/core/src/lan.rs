@@ -1,12 +1,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener as StdListener, UdpSocket as StdUdp},
+    fmt::Display,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdListener, UdpSocket as StdUdp},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use mdns_sd::ServiceDaemon;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
     runtime::{Builder, Runtime},
@@ -17,9 +19,11 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    Check, Device, Kind, Peer, Store,
+    Check, Device, Endpoint, Kind, Peer, Store,
     discovery::{Discovery, Interface, NearbyDevice},
+    endpoint::{MAX_ADDRESSES, canonical_address},
     model::now,
+    parse_endpoint,
     store::{Outgoing, RETAIN_CHECKS},
     wire::{CHUNK_SIZE, Channel, Header, Reply, Request},
 };
@@ -50,7 +54,7 @@ pub enum Event {
 pub struct PairRequest {
     pub id: Uuid,
     pub device: Device,
-    pub address: SocketAddrV4,
+    pub address: SocketAddr,
     pub code: String,
     pub incoming: bool,
     pub confirmed: bool,
@@ -59,13 +63,14 @@ pub struct PairRequest {
 #[derive(Clone, Debug)]
 pub struct PeerPresence {
     pub reachable: bool,
-    pub address: SocketAddrV4,
+    pub address: SocketAddr,
     pub last_error: Option<String>,
     checked: Instant,
 }
 
 pub struct LanStatus {
     pub interfaces: Vec<Interface>,
+    pub ipv6: bool,
     pub nearby: Vec<NearbyDevice>,
     pub mdns: String,
     pub broadcast: String,
@@ -83,11 +88,13 @@ struct Inner {
     private_key: [u8; 32],
     id: Uuid,
     port: u16,
+    ipv6: bool,
     discovery: Arc<Discovery>,
     pending: Mutex<BTreeMap<Uuid, Pending>>,
     presence: Mutex<BTreeMap<Uuid, PeerPresence>>,
     checks: Mutex<VecDeque<Check>>,
     events: broadcast::Sender<Event>,
+    connections: Arc<Semaphore>,
     transfers: Semaphore,
     pairing: Arc<Semaphore>,
     wake: Notify,
@@ -101,22 +108,15 @@ pub struct Lan {
     scanning: Arc<Semaphore>,
 }
 
-pub fn parse_endpoint(value: &str) -> Result<SocketAddrV4> {
-    let value = value.trim();
-    let address = match value.parse::<Ipv4Addr>() {
-        Ok(ip) => SocketAddrV4::new(ip, DEFAULT_PORT),
-        Err(_) => value
-            .parse()
-            .context("Enter a device IPv4 address or IPv4 address with port")?,
-    };
-    ensure!(
-        address.port() != 0
-            && !address.ip().is_unspecified()
-            && !address.ip().is_multicast()
-            && !address.ip().is_broadcast(),
-        "Enter a usable device address",
-    );
-    Ok(address)
+fn listen_ipv6(port: u16) -> std::io::Result<StdListener> {
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_only_v6(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port).into())?;
+    socket.listen(128)?;
+    Ok(socket.into())
 }
 
 impl Lan {
@@ -132,6 +132,7 @@ impl Lan {
             .build()?;
         let enter = runtime.enter();
         let listener = TcpListener::from_std(socket)?;
+        let ipv6_listener = listen_ipv6(port).and_then(TcpListener::from_std).ok();
         let id = store.device()?.id;
         let discovery = Arc::new(Discovery::new(id));
         let (events, _) = broadcast::channel(128);
@@ -141,16 +142,21 @@ impl Lan {
             store,
             id,
             port,
+            ipv6: ipv6_listener.is_some(),
             discovery,
             pending: Mutex::new(BTreeMap::new()),
             presence: Mutex::new(BTreeMap::new()),
             checks: Mutex::new(checks.into()),
             events,
+            connections: Arc::new(Semaphore::new(16)),
             transfers: Semaphore::new(2),
             pairing: Arc::new(Semaphore::new(3)),
             wake: Notify::new(),
         });
         runtime.spawn(Arc::clone(&inner).serve(listener));
+        if let Some(listener) = ipv6_listener {
+            runtime.spawn(Arc::clone(&inner).serve(listener));
+        }
         runtime.spawn(Arc::clone(&inner).run_outbox());
         runtime.spawn(Arc::clone(&inner).run_heartbeats());
         runtime.spawn(Arc::clone(&inner).run_archives());
@@ -215,6 +221,7 @@ impl Lan {
         let discovery = &self.inner.discovery;
         LanStatus {
             interfaces: discovery.links.lock().expect("interfaces").clone(),
+            ipv6: self.inner.ipv6,
             nearby: discovery.nearby(),
             mdns: discovery.mdns.lock().expect("mDNS status").clone(),
             broadcast: discovery
@@ -250,25 +257,46 @@ impl Lan {
         self.inner.wake.notify_one();
     }
 
-    pub fn pair(&self, addresses: Vec<SocketAddrV4>, expected: Option<Uuid>) -> Result<()> {
+    pub fn pair(&self, addresses: Vec<SocketAddr>, expected: Option<Uuid>) -> Result<()> {
         ensure!(
-            !addresses.is_empty(),
-            "No address is available for this device"
+            addresses.iter().any(|address| self
+                .inner
+                .discovery
+                .allows(canonical_address(*address).ip())),
+            "No local or VPN address is available for this device"
         );
-        ensure!(
-            addresses
-                .iter()
-                .any(|address| self.inner.discovery.local(*address.ip())),
-            "Enter an address reachable on the local network"
-        );
+        self.schedule_pair(addresses, expected, None)
+    }
+
+    pub fn pair_endpoint(&self, endpoint: Endpoint) -> Result<()> {
+        self.schedule_pair(Vec::new(), None, Some(endpoint))
+    }
+
+    fn schedule_pair(
+        &self,
+        addresses: Vec<SocketAddr>,
+        expected: Option<Uuid>,
+        endpoint: Option<Endpoint>,
+    ) -> Result<()> {
         let permit = Arc::clone(&self.inner.pairing)
             .try_acquire_owned()
             .context("Too many pairing requests are in progress")?;
         let inner = Arc::clone(&self.inner);
         self.runtime.spawn(async move {
             let _permit = permit;
-            if let Err(error) = inner.initiate_pair(addresses, expected).await {
-                let _ = inner.events.send(Event::PairFailed(error.to_string()));
+            let result = async {
+                let addresses = if let Some(endpoint) = &endpoint {
+                    inner.resolve(endpoint).await?
+                } else {
+                    addresses
+                };
+                inner
+                    .initiate_pair(addresses, expected, endpoint.as_ref())
+                    .await
+            }
+            .await;
+            if let Err(error) = result {
+                let _ = inner.events.send(Event::PairFailed(format!("{error:#}")));
             }
         });
         Ok(())
@@ -299,27 +327,28 @@ impl Lan {
             .map_err(|_| anyhow!("This pairing request has expired"))
     }
 
-    pub fn test_connection(&self, target: SocketAddrV4) -> Result<()> {
-        ensure!(
-            self.inner.discovery.local(*target.ip()),
-            "Enter an address reachable on the local network"
-        );
+    pub fn test_connection(&self, target: Endpoint) {
         let inner = Arc::clone(&self.inner);
         self.runtime.spawn(async move {
-            let result = timeout(HANDSHAKE_TIME * 2, async {
-                let mut channel = dial(target, &inner.private_key, None).await?;
+            let result = timeout(HANDSHAKE_TIME * 3, async {
+                let addresses = inner.resolve(&target).await?;
+                let (address, mut channel) = inner.dial_candidates(addresses, None, false).await?;
                 channel.send_control(&Request::Probe).await?;
-                expect_ready(channel.read_control().await?)
+                expect_ready(channel.read_control().await?)?;
+                Ok::<_, anyhow::Error>(address)
             })
             .await
             .context("Connection timed out")
             .and_then(|result| result);
             match result {
-                Ok(()) => inner.log(target, true, "N4TSUCLIP answered over encrypted TCP".into()),
+                Ok(address) => inner.log(
+                    target,
+                    true,
+                    format!("N4TSUCLIP answered over encrypted TCP at {address}"),
+                ),
                 Err(error) => inner.log(target, false, format!("{error:#}")),
             }
         });
-        Ok(())
     }
 
     pub fn scan_subnet(&self) -> Result<()> {
@@ -352,12 +381,19 @@ impl Drop for Lan {
 }
 
 impl Inner {
+    async fn resolve(&self, endpoint: &Endpoint) -> Result<Vec<SocketAddr>> {
+        timeout(
+            HANDSHAKE_TIME,
+            endpoint.resolve(|ip| self.discovery.allows(ip)),
+        )
+        .await
+        .with_context(|| format!("Address lookup timed out for {endpoint}"))?
+    }
+
     async fn serve(self: Arc<Self>, listener: TcpListener) {
-        let limits = Arc::new(Semaphore::new(16));
         loop {
             let (stream, source) = match listener.accept().await {
-                Ok((stream, SocketAddr::V4(source))) => (stream, source),
-                Ok(_) => continue,
+                Ok((stream, source)) => (stream, canonical_address(source)),
                 Err(error) => {
                     let _ = self
                         .events
@@ -366,10 +402,10 @@ impl Inner {
                     continue;
                 }
             };
-            if !self.discovery.local(*source.ip()) {
+            if !self.discovery.allows(source.ip()) {
                 continue;
             }
-            let Ok(permit) = Arc::clone(&limits).try_acquire_owned() else {
+            let Ok(permit) = Arc::clone(&self.connections).try_acquire_owned() else {
                 continue;
             };
             let this = Arc::clone(&self);
@@ -388,12 +424,9 @@ impl Inner {
                 };
                 let result = match request {
                     Request::Pair { device, port } => {
-                        this.respond_pair(
-                            &mut channel,
-                            device,
-                            SocketAddrV4::new(*source.ip(), port),
-                        )
-                        .await
+                        let mut address = source;
+                        address.set_port(port);
+                        this.respond_pair(&mut channel, device, address).await
                     }
                     request => {
                         let deadline = match &request {
@@ -417,20 +450,20 @@ impl Inner {
     async fn handle_request(
         &self,
         channel: &mut Channel,
-        source: SocketAddrV4,
+        source: SocketAddr,
         request: Request,
     ) -> Result<()> {
         match request {
             Request::Probe => channel.send_control(&Reply::Ready).await,
             Request::Ping { from, port } => {
                 let peer = self.store.authenticate(from, &channel.remote_key)?;
-                self.peer_success(&peer, *source.ip(), port)?;
+                self.peer_success(&peer, source, Some(port))?;
                 channel.send_control(&Reply::Ready).await
             }
             Request::Transfer { from, port, header } => {
                 let peer = self.store.authenticate(from, &channel.remote_key)?;
                 self.receive_transfer(channel, &peer, header).await?;
-                self.peer_success(&peer, *source.ip(), port)?;
+                self.peer_success(&peer, source, Some(port))?;
                 channel.send_control(&Reply::Received).await
             }
             Request::Pair { .. } => bail!("Unexpected pairing request"),
@@ -487,8 +520,9 @@ impl Inner {
 
     async fn initiate_pair(
         &self,
-        addresses: Vec<SocketAddrV4>,
+        addresses: Vec<SocketAddr>,
         expected: Option<Uuid>,
+        endpoint: Option<&Endpoint>,
     ) -> Result<()> {
         let (address, mut channel) = self.dial_candidates(addresses, None, true).await?;
         let exchange = async {
@@ -510,8 +544,10 @@ impl Inner {
                 expected.is_none_or(|id| device.id == id),
                 "Discovered device identity changed"
             );
-            let address = SocketAddrV4::new(*address.ip(), port);
-            self.verify_pair(&mut channel, device, address, false).await
+            ensure!(port != 0, "Invalid peer port");
+            // Keep the reached port when the address goes through a port forward.
+            self.verify_pair(&mut channel, device, address, false, endpoint)
+                .await
         }
         .await;
         if let Err(error) = &exchange {
@@ -524,13 +560,13 @@ impl Inner {
         self: &Arc<Self>,
         channel: &mut Channel,
         device: Device,
-        address: SocketAddrV4,
+        address: SocketAddr,
     ) -> Result<()> {
         let _permit = self
             .pairing
             .try_acquire()
             .context("Too many pairing requests are in progress")?;
-        let result = self.verify_pair(channel, device, address, true).await;
+        let result = self.verify_pair(channel, device, address, true, None).await;
         if let Err(error) = &result {
             let _ = self.events.send(Event::PairFailed(error.to_string()));
         }
@@ -541,8 +577,9 @@ impl Inner {
         &self,
         channel: &mut Channel,
         device: Device,
-        address: SocketAddrV4,
+        address: SocketAddr,
         incoming: bool,
+        endpoint: Option<&Endpoint>,
     ) -> Result<()> {
         ensure!(
             device.valid() && device.id != self.id && address.port() != 0,
@@ -600,7 +637,8 @@ impl Inner {
                 matches!(reply, Reply::Decision(true)),
                 "The other device declined pairing"
             );
-            self.store.trust(&device, &channel.remote_key, address)?;
+            self.store
+                .trust(&device, &channel.remote_key, address, endpoint)?;
             self.mark_presence(device.id, address, None);
             self.log(address, true, format!("Paired with {}", device.name));
             self.wake.notify_one();
@@ -616,21 +654,21 @@ impl Inner {
 
     async fn dial_candidates(
         &self,
-        addresses: Vec<SocketAddrV4>,
+        addresses: Vec<SocketAddr>,
         pin: Option<[u8; 32]>,
         log: bool,
-    ) -> Result<(SocketAddrV4, Channel)> {
+    ) -> Result<(SocketAddr, Channel)> {
         let mut tried = BTreeSet::new();
         let mut attempts = JoinSet::new();
         for address in addresses
             .into_iter()
-            .filter(|address| tried.insert(*address))
-            .take(9)
+            .map(canonical_address)
+            .filter(|address| {
+                address.port() != 0 && self.discovery.allows(address.ip()) && tried.insert(*address)
+            })
+            .take(MAX_ADDRESSES + 1)
         {
             let secret = self.private_key;
-            if !self.discovery.local(*address.ip()) {
-                continue;
-            }
             attempts.spawn(async move { (address, dial(address, &secret, pin).await) });
         }
         let mut errors = Vec::new();
@@ -648,13 +686,21 @@ impl Inner {
             }
         }
         if errors.is_empty() {
-            bail!("No usable LAN address");
+            bail!("No usable local or VPN address");
         }
         bail!("{}", errors.join(" · "))
     }
 
-    async fn dial_peer(&self, peer: &Peer, log: bool) -> Result<(SocketAddrV4, Channel)> {
+    async fn dial_peer(&self, peer: &Peer, log: bool) -> Result<(SocketAddr, Channel)> {
         let mut addresses = vec![peer.address];
+        if let Some(endpoint) = peer
+            .endpoint
+            .as_deref()
+            .and_then(|value| parse_endpoint(value).ok())
+            && let Ok(resolved) = self.resolve(&endpoint).await
+        {
+            addresses.extend(resolved);
+        }
         addresses.extend(self.discovery.candidates(peer.device.id));
         self.dial_candidates(addresses, Some(peer.public_key), log)
             .await
@@ -682,7 +728,7 @@ impl Inner {
                                 })
                                 .await?;
                             expect_ready(channel.read_control().await?)?;
-                            inner.peer_success(&peer, *address.ip(), address.port())
+                            inner.peer_success(&peer, address, None)
                         })
                         .await
                         .context("Heartbeat timed out")
@@ -796,20 +842,31 @@ impl Inner {
             _ => bail!("Device declined the transfer"),
         }
         self.store.acknowledge(delivery.row)?;
-        self.peer_success(&peer, *address.ip(), address.port())?;
+        self.peer_success(&peer, address, None)?;
         let _ = self.events.send(Event::Delivered);
         Ok(())
     }
 
-    fn peer_success(&self, peer: &Peer, ip: Ipv4Addr, port: u16) -> Result<()> {
-        ensure!(port > 0, "Invalid peer port");
-        let address = SocketAddrV4::new(ip, port);
+    fn peer_success(
+        &self,
+        peer: &Peer,
+        mut address: SocketAddr,
+        announced_port: Option<u16>,
+    ) -> Result<()> {
+        if let Some(port) = announced_port {
+            ensure!(port > 0, "Invalid peer port");
+            if peer.endpoint.is_some() {
+                address = peer.address;
+            } else {
+                address.set_port(port);
+            }
+        }
         self.store.note_address(peer, address)?;
         self.mark_presence(peer.device.id, address, None);
         Ok(())
     }
 
-    fn mark_presence(&self, id: Uuid, address: SocketAddrV4, last_error: Option<String>) {
+    fn mark_presence(&self, id: Uuid, address: SocketAddr, last_error: Option<String>) {
         let presence = PeerPresence {
             reachable: last_error.is_none(),
             address,
@@ -822,7 +879,8 @@ impl Inner {
             .insert(id, presence);
     }
 
-    fn log(&self, target: SocketAddrV4, success: bool, message: String) {
+    fn log(&self, target: impl Display, success: bool, message: String) {
+        let target = target.to_string();
         let mut checks = self.checks.lock().expect("connection checks");
         if checks.front().is_some_and(|entry| {
             entry.target == target && entry.message == message && now() - entry.at < 4
@@ -853,7 +911,7 @@ fn transfer_time(kind: Kind) -> Duration {
     }
 }
 
-async fn dial(address: SocketAddrV4, secret: &[u8; 32], pin: Option<[u8; 32]>) -> Result<Channel> {
+async fn dial(address: SocketAddr, secret: &[u8; 32], pin: Option<[u8; 32]>) -> Result<Channel> {
     timeout(HANDSHAKE_TIME, async {
         let stream = TcpStream::connect(address)
             .await

@@ -1,5 +1,6 @@
 mod conversation;
 mod discovery;
+mod endpoint;
 mod lan;
 mod model;
 mod storage;
@@ -7,7 +8,8 @@ mod store;
 mod wire;
 
 pub use discovery::{DiscoveryMethod, Interface, NearbyDevice};
-pub use lan::{DEFAULT_PORT, Event, Lan, LanStatus, PairRequest, PeerPresence, parse_endpoint};
+pub use endpoint::{Endpoint, parse_endpoint};
+pub use lan::{DEFAULT_PORT, Event, Lan, LanStatus, PairRequest, PeerPresence};
 pub use model::{
     Check, ConversationContent, ConversationEntry, Device, Direction, HistoryEntry, Item, Kind,
     MAX_FILE_BYTES, MAX_IMAGE_BYTES, MAX_PIXELS, MAX_TEXT_BYTES, Peer, Settings, Stats,

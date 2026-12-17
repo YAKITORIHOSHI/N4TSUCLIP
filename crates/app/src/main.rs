@@ -89,6 +89,12 @@ fn run() -> Result<()> {
     let Some(_lock) = desktop::instance_lock(&options.directory, options.background)? else {
         return Ok(());
     };
+    #[cfg(target_os = "linux")]
+    if options.startup_args.is_empty()
+        && let Err(error) = desktop::register_launcher()
+    {
+        eprintln!("{APP_NAME} · Register desktop launcher: {error:#}");
+    }
     let access = vault::prepare(&options.directory)?;
 
     let native = eframe::NativeOptions {

@@ -1,10 +1,12 @@
 use std::{
-    io::Cursor,
-    net::SocketAddrV4,
+    fs::File,
+    io::{Cursor, Read},
+    net::SocketAddr,
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, ImageDecoder, Limits, codecs::png::PngDecoder};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -82,6 +84,28 @@ impl Item {
             data,
             preview: name.to_owned(),
         })
+    }
+
+    pub fn can_broadcast_file(name: &str) -> bool {
+        valid_file_name(name) && !name.to_ascii_lowercase().ends_with(".zip")
+    }
+
+    pub fn read_file(path: &Path) -> Result<Self> {
+        let name = path
+            .file_name()
+            .context("Choose a file with a name")?
+            .to_string_lossy();
+        let metadata = path.metadata()?;
+        ensure!(metadata.is_file(), "Choose a regular file");
+        ensure!(
+            metadata.len() <= MAX_FILE_BYTES as u64,
+            "File exceeds 64 MiB"
+        );
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Self::file(&name, bytes)
     }
 
     pub(crate) fn new(kind: Kind, data: Vec<u8>) -> Result<Self> {
@@ -192,15 +216,17 @@ pub(crate) fn valid_name(name: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct Peer {
     pub device: Device,
-    pub address: SocketAddrV4,
+    pub address: SocketAddr,
+    pub(crate) endpoint: Option<String>,
     pub send_copies: bool,
     pub apply_copies: bool,
     pub(crate) public_key: [u8; 32],
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub sync: bool,
+    pub share_all: bool,
     pub notifications: bool,
     pub close_to_tray: bool,
 }
@@ -249,7 +275,7 @@ pub struct ConversationEntry {
 
 #[derive(Clone, Debug)]
 pub struct Check {
-    pub target: SocketAddrV4,
+    pub target: String,
     pub message: String,
     pub success: bool,
     pub at: i64,

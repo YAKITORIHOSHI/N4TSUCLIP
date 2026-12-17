@@ -166,9 +166,9 @@ pub(crate) fn messages(
         return Ok(Vec::new());
     };
     let mut statement = conn.prepare(
-        "SELECT row, id, direction, kind, CASE WHEN kind=3 THEN CAST(data AS TEXT) END,
-            preview, length(data), state, last_error
-         FROM activity WHERE conversation_id=?1 ORDER BY id DESC, row DESC LIMIT ?2",
+        "SELECT row, id, direction, kind, CASE WHEN kind=3 THEN CAST(payload AS TEXT) END,
+            preview, payload_size, state, last_error
+         FROM activity_payloads WHERE conversation_id=?1 ORDER BY id DESC, row DESC LIMIT ?2",
     )?;
     let mut entries = Vec::new();
     let mut rows = statement.query(params![id, limit as i64])?;
@@ -222,9 +222,9 @@ struct Envelope {
 
 fn write_archive(conn: &Connection, destination: &Path, key: &ConversationKey) -> Result<()> {
     let mut statement = conn.prepare(
-        "SELECT row, id, direction, kind, CASE WHEN kind=3 THEN CAST(data AS TEXT) END,
-            preview, length(data), digest
-         FROM activity
+        "SELECT row, id, direction, kind, CASE WHEN kind=3 THEN CAST(payload AS TEXT) END,
+            preview, payload_size, digest
+         FROM activity_payloads
          WHERE conversation_id=?1 AND state IN (0, 2)
          ORDER BY id, CASE WHEN direction=1 THEN ?2 ELSE ?3 END",
     )?;
@@ -348,7 +348,7 @@ mod tests {
             .public
             .try_into()
             .map_err(|_| anyhow!("Unexpected Noise key length"))?;
-        store.trust(&peer, &public_key, "127.0.0.1:47473".parse()?)?;
+        store.trust(&peer, &public_key, "127.0.0.1:47473".parse()?, None)?;
         let row = store.queue(
             peer.id,
             &Item::text(Kind::Chat, "Encrypted archive message")?,

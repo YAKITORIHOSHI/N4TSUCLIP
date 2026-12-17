@@ -1,6 +1,6 @@
 use std::{
     fs,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
     thread,
@@ -20,8 +20,8 @@ fn start(path: &Path, name: &str, port: u16) -> Result<(Arc<Store>, Lan)> {
     Ok((store, lan))
 }
 
-fn address(lan: &Lan) -> SocketAddrV4 {
-    SocketAddrV4::new(Ipv4Addr::LOCALHOST, lan.port())
+fn address(lan: &Lan) -> SocketAddr {
+    SocketAddr::new(Ipv4Addr::LOCALHOST.into(), lan.port())
 }
 
 fn eventually(mut condition: impl FnMut() -> Result<bool>) -> Result<()> {
@@ -37,6 +37,10 @@ fn eventually(mut condition: impl FnMut() -> Result<bool>) -> Result<()> {
 
 fn confirm_pair(first: &Lan, second: &Lan) -> Result<()> {
     first.pair(vec![address(second)], None)?;
+    accept_pair(first, second)
+}
+
+fn accept_pair(first: &Lan, second: &Lan) -> Result<()> {
     eventually(|| Ok(first.pair_requests().len() == 1 && second.pair_requests().len() == 1))?;
     let first_request = &first.pair_requests()[0];
     let second_request = &second.pair_requests()[0];
@@ -171,13 +175,144 @@ fn declined_pair_never_persists_trust() -> Result<()> {
 }
 
 #[test]
-fn enforces_payload_limits_and_numeric_lan_addresses() {
+fn enforces_payload_limits_and_parses_direct_endpoints() {
     assert!(Item::text(Kind::Text, "x".repeat(n4tsuclip_core::MAX_TEXT_BYTES + 1)).is_err());
     assert!(Item::png(vec![1, 2, 3]).is_err());
     assert_eq!(parse_endpoint("192.168.1.42").unwrap().port(), 47473);
     assert_eq!(parse_endpoint("192.168.1.42:47890").unwrap().port(), 47890);
-    assert!(parse_endpoint("example.com:47473").is_err());
+    assert_eq!(
+        parse_endpoint("100.64.2.7").unwrap().to_string(),
+        "100.64.2.7:47473"
+    );
+    assert_eq!(
+        parse_endpoint("fd7a:115c:a1e0::25").unwrap().to_string(),
+        "[fd7a:115c:a1e0::25]:47473"
+    );
+    assert_eq!(
+        parse_endpoint("[fd7a:115c:a1e0::25]:47890").unwrap().port(),
+        47890
+    );
+    assert_eq!(
+        parse_endpoint("Laptop.Tailnet.ts.net").unwrap().to_string(),
+        "laptop.tailnet.ts.net:47473"
+    );
+    assert_eq!(
+        parse_endpoint("[::ffff:127.0.0.1]:47473")
+            .unwrap()
+            .to_string(),
+        "127.0.0.1:47473"
+    );
+    assert!(parse_endpoint("tcp://local-device").is_err());
+    assert!(parse_endpoint("laptop..ts.net").is_err());
+    assert!(parse_endpoint("laptop:0").is_err());
     assert!(parse_endpoint("0.0.0.0").is_err());
+}
+
+#[test]
+fn direct_probe_and_transfer_work_with_hostnames_and_ipv6() -> Result<()> {
+    let sender_dir = tempdir()?;
+    let receiver_dir = tempdir()?;
+    let (sender, first) = start(sender_dir.path(), "Studio", 0)?;
+    let (receiver, second) = start(receiver_dir.path(), "Laptop", 0)?;
+    let hostname = format!("localhost:{}", second.port());
+    first.test_connection(parse_endpoint(&hostname)?);
+    eventually(|| {
+        Ok(first
+            .status()
+            .checks
+            .iter()
+            .any(|check| check.target == hostname && check.success))
+    })?;
+
+    // Exercise the IPv6-only listener where the test host supports IPv6.
+    let address = if second.status().ipv6 {
+        SocketAddr::new(Ipv6Addr::LOCALHOST.into(), second.port())
+    } else {
+        address(&second)
+    };
+    first.pair_endpoint(parse_endpoint(&address.to_string())?)?;
+    accept_pair(&first, &second)?;
+    eventually(|| {
+        Ok(sender
+            .peers()?
+            .first()
+            .is_some_and(|peer| peer.address == address))
+    })?;
+    sender.queue(
+        receiver.device()?.id,
+        &Item::text(Kind::Chat, "Message over the direct endpoint")?,
+    )?;
+    first.wake_outbox();
+    eventually(|| Ok(receiver.conversation(sender.device()?.id, 10)?.len() == 1))?;
+    assert!(matches!(
+        &receiver.conversation(sender.device()?.id, 10)?[0].content,
+        ConversationContent::Text(text) if text == "Message over the direct endpoint"
+    ));
+    Ok(())
+}
+
+#[test]
+fn copies_reach_all_paired_devices_and_archive_single_files() -> Result<()> {
+    let source_dir = tempdir()?;
+    let left_dir = tempdir()?;
+    let right_dir = tempdir()?;
+    let (source, sender) = start(source_dir.path(), "Sender", 0)?;
+    let (left, first) = start(left_dir.path(), "First recipient", 0)?;
+    let (right, second) = start(right_dir.path(), "Second recipient", 0)?;
+
+    confirm_pair(&sender, &first)?;
+    eventually(|| Ok(source.peers()?.len() == 1 && left.peers()?.len() == 1))?;
+    confirm_pair(&sender, &second)?;
+    eventually(|| Ok(source.peers()?.len() == 2 && right.peers()?.len() == 1))?;
+
+    let bytes: Vec<u8> = (0..130_000).map(|index| (index % 251) as u8).collect();
+    let file = Item::file("notes.unknown", bytes.clone())?;
+    let before = Settings {
+        sync: true,
+        ..source.settings()?
+    };
+    source.set_settings(before)?;
+    assert_eq!(source.capture(&file)?, (0, 0));
+    assert!(source.peers()?.iter().all(|peer| !peer.send_copies));
+    source.set_settings(Settings {
+        share_all: true,
+        ..before
+    })?;
+    assert_eq!(
+        source.capture(&Item::file("archive.ZIP", vec![1, 2, 3])?)?,
+        (0, 0)
+    );
+
+    let text = "Long clipboard text for both devices\n".repeat(3000);
+    assert_eq!(source.capture(&Item::text(Kind::Text, &text)?)?, (2, 0));
+    assert_eq!(source.capture(&file)?, (2, 0));
+    sender.wake_outbox();
+
+    let sender_id = source.device()?.id;
+    let left_id = left.device()?.id;
+    let right_id = right.device()?.id;
+    eventually(|| {
+        Ok(source.stats()?.sent == 4
+            && left.conversation_archive(sender_id)?.is_some()
+            && right.conversation_archive(sender_id)?.is_some()
+            && source.conversation_archive(left_id)?.is_some()
+            && source.conversation_archive(right_id)?.is_some())
+    })?;
+    for (receiver, receiver_id) in [(&left, left_id), (&right, right_id)] {
+        let history = receiver.history(10)?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(receiver.item(history[0].row)?.data(), text.as_bytes());
+        let thread = receiver.conversation(sender_id, 10)?;
+        assert_eq!(thread.len(), 1);
+        assert!(!thread[0].outgoing);
+        assert_eq!(receiver.item(thread[0].row)?.data(), bytes);
+        let archived = fs::read(receiver.conversation_archive(sender_id)?.unwrap())?;
+        assert_eq!(
+            archived,
+            fs::read(source.conversation_archive(receiver_id)?.unwrap())?
+        );
+    }
+    Ok(())
 }
 
 #[test]

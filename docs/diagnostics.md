@@ -1,9 +1,13 @@
 # LAN diagnostics
 
-1. Open N4TSUCLIP on both devices. The **Devices** page shows the preferred local IPv4 endpoint. **LAN diagnostics** lists every active IPv4 adapter.
+1. Open N4TSUCLIP on both devices. The **Devices** page shows the preferred local endpoint. **LAN diagnostics → Network adapters** lets you copy IPv4 and private IPv6 addresses, including those on VPN interfaces.
 2. From one device, paste the other device’s endpoint into **Test connection**. A successful encrypted handshake confirms that TCP traffic reaches N4TSUCLIP. Pairing then verifies the displayed code.
 3. If direct TCP works and discovery is empty, use **Search subnet** or pair by address. Subnet search sends app discovery packets on UDP port 47473 to nearby addresses on directly attached networks. On larger networks it searches the local /24, with a total cap of 600 addresses.
 4. If TCP times out, check the port in both host firewalls and confirm the devices can communicate across Wi-Fi and Ethernet. Guest networks, VLAN separation, and AP/client isolation can block unicast too. Disable isolation only for a LAN you administer and want to bridge.
+
+For Tailscale, use the other device’s Tailscale IP or MagicDNS name in **Test connection** and **Pair device**. Direct pairing and delivery need TCP to the app’s listening port. Check that the devices can reach each other under the tailnet’s access rules. [Connect to devices on Tailscale](https://tailscale.com/docs/how-to/connect-to-devices)
+
+A VirtualBox guest using the default NAT can show `10.0.2.15` even when the host cannot initiate a connection to that address. If both devices are on Tailscale, pair using the guest’s Tailscale address. VirtualBox also supports a bridged or host-only adapter, or a forwarded TCP port if you need the host to reach the guest through NAT. [VirtualBox networking modes](https://www.virtualbox.org/manual/ch06.html#network_nat)
 
 On Windows, the diagnostics page reports the active network profile categories when Windows exposes them. Set a trusted LAN to the **Private** profile and allow N4TSUCLIP through Windows Defender Firewall for that profile. On macOS, run the app bundle and grant Local Network access under **System Settings → Privacy & Security**. On Linux, check the active firewall rules for the app’s TCP and UDP ports. [Windows network profiles](https://learn.microsoft.com/en-us/powershell/module/netconnection/get-netconnectionprofile), [macOS local network access](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
 

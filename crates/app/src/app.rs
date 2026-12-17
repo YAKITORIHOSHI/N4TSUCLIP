@@ -1,7 +1,7 @@
 use std::{
     fs::File,
     io::Read,
-    net::SocketAddrV4,
+    net::{Ipv4Addr, SocketAddr},
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -93,7 +93,15 @@ impl Filter {
 
 enum Dialog {
     Pair,
-    Preview { entry: HistoryEntry, body: Preview },
+    Preview {
+        entry: HistoryEntry,
+        body: Preview,
+    },
+    AttachmentImage {
+        row: i64,
+        name: String,
+        texture: TextureHandle,
+    },
     Remove(Peer),
     Clear,
 }
@@ -282,12 +290,13 @@ impl App {
     fn update_settings(&mut self, settings: Settings) {
         let result = self.store.set_settings(settings);
         if result.is_ok() {
-            let changed = self.view.settings.sync != settings.sync;
+            let sync_changed = self.view.settings.sync != settings.sync;
+            let mode_changed = self.view.settings.share_all != settings.share_all;
             self.view.settings = settings;
-            if changed {
-                if let Some(tray) = &self.tray {
-                    tray.update_sync(settings.sync);
-                }
+            if sync_changed && let Some(tray) = &self.tray {
+                tray.update_sync(settings.sync);
+            }
+            if sync_changed || mode_changed {
                 self.lan.wake_outbox();
             }
         }
@@ -597,7 +606,9 @@ impl App {
                     ui.vertical(|ui| {
                         ui.label(theme::strong("Clipboard sync", 13.0, INK));
                         ui.label(theme::text(
-                            if self.view.settings.sync {
+                            if self.view.settings.sync && self.view.settings.share_all {
+                                "Sharing with all paired devices"
+                            } else if self.view.settings.sync {
                                 "Monitoring enabled"
                             } else {
                                 "Paused"
@@ -619,7 +630,7 @@ impl App {
                 });
             });
             ui.add_space(4.0);
-            dashboard::lockup(ui, "Encrypted transfers · LAN only");
+            dashboard::lockup(ui, "Encrypted transfers · LAN and VPN");
         });
         ui.add_space(6.0);
         if !self.view.peers.is_empty() {
@@ -651,10 +662,11 @@ impl App {
             .view
             .lan
             .interfaces
-            .first()
+            .iter()
+            .find(|interface| interface.address.is_ipv4() || self.view.lan.ipv6)
             .map(|interface| interface.address)
-            .unwrap_or(std::net::Ipv4Addr::LOCALHOST);
-        SocketAddrV4::new(address, self.lan.port()).to_string()
+            .unwrap_or_else(|| Ipv4Addr::LOCALHOST.into());
+        SocketAddr::new(address, self.lan.port()).to_string()
     }
 
     fn nearby_unpaired(&self) -> usize {
@@ -909,14 +921,8 @@ impl App {
     fn show_item(&mut self, ctx: &egui::Context, entry: &HistoryEntry) {
         let result = self.store.item(entry.row).and_then(|item| {
             if item.kind() == Kind::Image {
-                let image = decode_png(item.data())?.thumbnail(960, 760).to_rgba8();
-                let size = [image.width() as usize, image.height() as usize];
-                let texture = ctx.load_texture(
-                    format!("clipboard-{}", entry.row),
-                    egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
-                    egui::TextureOptions::LINEAR,
-                );
-                Ok(Preview::Image(texture))
+                image_texture(ctx, format!("clipboard-{}", entry.row), item.data())
+                    .map(Preview::Image)
             } else {
                 Ok(Preview::Text(shorten(
                     std::str::from_utf8(item.data())?,
@@ -1018,7 +1024,15 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 let mut send = peer.send_copies;
                 let mut apply = peer.apply_copies;
-                ui.checkbox(&mut send, "Send my new copies");
+                if self.view.settings.share_all && self.view.settings.sync {
+                    ui.label(theme::text(
+                        "Sharing new copies with all paired devices",
+                        12.0,
+                        LAVENDER,
+                    ));
+                } else {
+                    ui.checkbox(&mut send, "Send my new copies");
+                }
                 ui.checkbox(&mut apply, "Apply received copies");
                 if send != peer.send_copies || apply != peer.apply_copies {
                     self.report(
@@ -1106,7 +1120,7 @@ impl App {
             ui.set_width(ui.available_width());
             theme::title(ui, "Test a direct connection");
             ui.label(theme::text(
-                "Enter the address shown on the other device to check its encrypted LAN listener.",
+                "Enter the other device’s IP address or hostname to test its encrypted connection.",
                 13.0,
                 MUTED,
             ));
@@ -1114,15 +1128,15 @@ impl App {
                 let width = (ui.available_width() - 175.0).min(420.0);
                 let input = ui.add_sized(
                     [width, 35.0],
-                    theme::field(&mut self.test_address, "192.168.1.24 or IP:port").char_limit(34),
+                    theme::field(&mut self.test_address, "IP address or hostname").char_limit(260),
                 );
                 let clicked = theme::action(ui, "Test connection", true).clicked();
                 if clicked
                     || (input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                 {
                     let result = parse_endpoint(&self.test_address)
-                        .and_then(|address| self.lan.test_connection(address));
-                    self.report(result, "Testing encrypted LAN connection…");
+                        .map(|endpoint| self.lan.test_connection(endpoint));
+                    self.report(result, "Testing encrypted connection…");
                 }
             });
         });
@@ -1131,7 +1145,15 @@ impl App {
         theme::card(CARD, 13).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(theme::text(
-                format!("TCP listener   0.0.0.0:{}", self.lan.port()),
+                format!(
+                    "TCP port {} · {}",
+                    self.lan.port(),
+                    if self.view.lan.ipv6 {
+                        "IPv4 and IPv6"
+                    } else {
+                        "IPv4"
+                    },
+                ),
                 13.0,
                 INK,
             ));
@@ -1173,8 +1195,13 @@ impl App {
             },
         ));
         if self.view.lan.interfaces.is_empty() {
-            ui.label(theme::text("No active IPv4 adapter found.", 13.0, MUTED));
+            ui.label(theme::text(
+                "No active network adapters found.",
+                13.0,
+                MUTED,
+            ));
         }
+        let mut copy_address = None;
         for interface in &self.view.lan.interfaces {
             theme::card(PANEL, 9).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1185,11 +1212,21 @@ impl App {
                         13.0,
                         MUTED,
                     ));
-                    if !interface.preferred {
+                    if interface.virtual_adapter {
+                        ui.label(theme::text("VPN or virtual adapter", 12.0, QUIET));
+                    } else if !interface.preferred {
                         ui.label(theme::text("Secondary adapter", 12.0, QUIET));
+                    }
+                    if (interface.address.is_ipv4() || self.view.lan.ipv6)
+                        && theme::quiet_action(ui, "Copy address").clicked()
+                    {
+                        copy_address = Some(SocketAddr::new(interface.address, self.lan.port()));
                     }
                 });
             });
+        }
+        if let Some(address) = copy_address {
+            self.clipboard_job(Job::CopyText(address.to_string()));
         }
         ui.add_space(9.0);
         theme::title(ui, "Connection checks");
@@ -1205,7 +1242,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(theme::strong(
-                        check.target.to_string(),
+                        &check.target,
                         13.0,
                         if check.success { GREEN } else { RED },
                     ));
@@ -1217,7 +1254,7 @@ impl App {
         ui.add_space(9.0);
         theme::title(ui, "If a device is missing");
         ui.label(theme::text(
-            format!("Try its IPv4 address when multicast is filtered. Check TCP and UDP port {} in both host firewalls and make sure guest Wi-Fi or client isolation permits traffic between Wi-Fi and Ethernet.", self.lan.port()), 13.0, MUTED,
+            format!("For Tailscale or another VPN, try the other device’s VPN IP or hostname. For local discovery, check UDP port {} and guest Wi-Fi isolation. Direct pairing uses TCP on the listening port.", self.lan.port()), 13.0, MUTED,
         ));
         #[cfg(target_os = "windows")]
         ui.label(theme::text("On Windows, use the Private network profile for a LAN you trust and allow N4TSUCLIP through Windows Defender Firewall.", 13.0, MUTED));
@@ -1261,8 +1298,13 @@ impl App {
             ui.set_width(ui.available_width());
             theme::title(ui, "Clipboard and background");
             let mut settings = self.view.settings;
-            setting(ui, "Automatic clipboard sync", "Monitor new copies. Choose which devices can send or apply them on the Devices page.",
+            setting(ui, "Automatic clipboard sync", "Monitor new copies and resume queued clipboard transfers.",
                 &mut settings.sync);
+            if setting(ui, "Share new copies with all paired devices", "Send text, images, and single files while sync is on. Skips folders and ZIP files.", &mut settings.share_all)
+                && settings.share_all
+            {
+                settings.sync = true;
+            }
             setting(ui, "Desktop notifications", "Show pairing and received-item alerts.", &mut settings.notifications);
             ui.add_enabled_ui(self.tray.is_some(), |ui| {
                 setting(ui, "Close to tray", "Keep LAN and clipboard monitoring active after closing the window.", &mut settings.close_to_tray);
@@ -1270,9 +1312,7 @@ impl App {
             if let Some(error) = &self.tray_issue {
                 ui.label(theme::text("System tray unavailable", 12.0, AMBER)).on_hover_text(error);
             }
-            if settings.sync != self.view.settings.sync || settings.notifications != self.view.settings.notifications
-                || settings.close_to_tray != self.view.settings.close_to_tray
-            {
+            if settings != self.view.settings {
                 self.update_settings(settings);
             }
             let mut launch = self.autostart.unwrap_or_default();
@@ -1310,8 +1350,11 @@ impl App {
         });
     }
 
-    fn pair_with(&mut self, addresses: Vec<SocketAddrV4>, device: Option<Uuid>) {
-        let result = self.lan.pair(addresses, device);
+    fn pair_with(&mut self, addresses: Vec<SocketAddr>, device: Option<Uuid>) {
+        self.report_pair_start(self.lan.pair(addresses, device));
+    }
+
+    fn report_pair_start(&mut self, result: Result<()>) {
         if result.is_ok() {
             self.pair_started = Some(Instant::now());
         }
@@ -1376,7 +1419,7 @@ impl App {
         }
 
         ui.label(theme::text(
-            "Open N4TSUCLIP on the other device. Select it below or enter its LAN address.",
+            "Select the other device below or enter its IP address. For Tailscale, you can also enter its MagicDNS name.",
             13.0,
             MUTED,
         ));
@@ -1398,9 +1441,9 @@ impl App {
                 [ui.available_width() - 100.0, 34.0],
                 theme::field(
                     &mut self.pair_address,
-                    "IPv4 address, IP:port, or device ID",
+                    "IP address, hostname, or device ID",
                 )
-                .char_limit(48),
+                .char_limit(260),
             );
             let clicked = theme::action(ui, "Connect", true).clicked();
             if clicked
@@ -1417,15 +1460,14 @@ impl App {
                         self.pair_with(found.addresses.clone(), Some(id));
                     } else {
                         self.toast(
-                            "This device ID is absent from discovery. Try its LAN address.",
+                            "This device ID is absent from discovery. Try its IP address or hostname.",
                             true,
                         );
                     }
                 } else {
-                    match parse_endpoint(&self.pair_address) {
-                        Ok(address) => self.pair_with(vec![address], None),
-                        Err(error) => self.toast(error.to_string(), true),
-                    }
+                    let result = parse_endpoint(&self.pair_address)
+                        .and_then(|endpoint| self.lan.pair_endpoint(endpoint));
+                    self.report_pair_start(result);
                 }
             }
         });
@@ -1466,11 +1508,12 @@ impl App {
         let id = match &dialog {
             Dialog::Pair => "pair",
             Dialog::Preview { .. } => "preview",
+            Dialog::AttachmentImage { .. } => "attachment-image",
             Dialog::Remove(_) => "remove",
             Dialog::Clear => "clear",
         };
         let response = egui::Modal::new(egui::Id::new(id)).frame(theme::card(PANEL, 19)).show(ctx, |ui| {
-            ui.set_width(if id == "preview" { 550.0 } else { 455.0 });
+            ui.set_width(if matches!(id, "preview" | "attachment-image") { 550.0 } else { 455.0 });
             match &mut dialog {
                 Dialog::Pair => self.pair_dialog(ui),
                 Dialog::Preview { entry, body } => {
@@ -1482,15 +1525,22 @@ impl App {
                     ui.add_space(3.0);
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| match body {
                         Preview::Text(text) => { ui.label(egui::RichText::new(text.as_str()).monospace().size(13.0)); }
-                        Preview::Image(texture) => {
-                            let size = texture.size_vec2();
-                            let scale = (ui.available_width() / size.x).min(345.0 / size.y).min(1.0);
-                            ui.image((texture.id(), size * scale));
-                        }
+                        Preview::Image(texture) => draw_image_preview(ui, texture),
                     });
                     ui.add_space(6.0);
                     if theme::action(ui, "Copy item", true).clicked() {
                         self.clipboard_job(Job::CopyItem(entry.row));
+                    }
+                    close
+                }
+                Dialog::AttachmentImage { row, name, texture } => {
+                    let close = dialog_heading(ui, "Image preview");
+                    ui.add(egui::Label::new(theme::text(name.as_str(), 12.5, MUTED)).truncate());
+                    ui.add_space(4.0);
+                    draw_image_preview(ui, texture);
+                    ui.add_space(6.0);
+                    if theme::action(ui, "Copy image", true).clicked() {
+                        self.clipboard_job(Job::CopyAttachmentImage(*row));
                     }
                     close
                 }
@@ -1707,6 +1757,22 @@ fn setting(ui: &mut Ui, label: &str, description: &str, value: &mut bool) -> boo
         .inner
     })
     .inner
+}
+
+fn image_texture(ctx: &egui::Context, label: String, bytes: &[u8]) -> Result<TextureHandle> {
+    let image = decode_png(bytes)?.thumbnail(960, 760).to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    Ok(ctx.load_texture(
+        label,
+        egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
+fn draw_image_preview(ui: &mut Ui, texture: &TextureHandle) {
+    let size = texture.size_vec2();
+    let scale = (ui.available_width() / size.x).min(345.0 / size.y).min(1.0);
+    ui.image((texture.id(), size * scale));
 }
 
 fn dialog_heading(ui: &mut Ui, label: &str) -> bool {

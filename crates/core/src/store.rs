@@ -1,6 +1,6 @@
 use std::{
     fs::DirBuilder,
-    net::SocketAddrV4,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::T
 use uuid::Uuid;
 
 use crate::{
-    conversation,
+    Endpoint, conversation,
     model::{
         Check, ConversationEntry, Device, Direction, HistoryEntry, Item, Kind, Peer, Settings,
         Stats, TransferState, now, valid_name,
@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS settings (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     sync INTEGER NOT NULL DEFAULT 0,
     notifications INTEGER NOT NULL DEFAULT 1,
-    close_to_tray INTEGER NOT NULL DEFAULT 1
+    close_to_tray INTEGER NOT NULL DEFAULT 1,
+    share_all INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO settings (singleton) VALUES (1);
 CREATE TABLE IF NOT EXISTS peers (
@@ -46,7 +47,8 @@ CREATE TABLE IF NOT EXISTS peers (
     public_key BLOB NOT NULL UNIQUE CHECK (length(public_key) = 32),
     address TEXT NOT NULL,
     send_copies INTEGER NOT NULL DEFAULT 0,
-    apply_copies INTEGER NOT NULL DEFAULT 0
+    apply_copies INTEGER NOT NULL DEFAULT 0,
+    endpoint TEXT
 );
 CREATE TABLE IF NOT EXISTS activity (
     row INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -67,6 +69,21 @@ CREATE TABLE IF NOT EXISTS activity (
     conversation_id TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS activity_queue ON activity (state, peer_id, row);
+CREATE TABLE IF NOT EXISTS clipboard_payloads (
+    id TEXT PRIMARY KEY,
+    data BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS activity_shared_payload ON activity (id, state) WHERE automatic=2;
+CREATE VIEW IF NOT EXISTS activity_payloads AS
+    SELECT a.*, coalesce(shared.data, a.data) AS payload,
+        coalesce(length(shared.data), length(a.data)) AS payload_size
+    FROM activity a LEFT JOIN clipboard_payloads shared ON a.automatic=2 AND a.id=shared.id;
+CREATE TRIGGER IF NOT EXISTS delete_unused_clipboard_payload AFTER DELETE ON activity
+WHEN OLD.automatic=2
+BEGIN
+    DELETE FROM clipboard_payloads WHERE id=OLD.id
+        AND NOT EXISTS (SELECT 1 FROM activity WHERE automatic=2 AND id=OLD.id);
+END;
 CREATE TABLE IF NOT EXISTS receipts (
     peer_id TEXT NOT NULL,
     id TEXT NOT NULL,
@@ -122,6 +139,24 @@ impl Store {
         if !has_conversation {
             connection.execute_batch(
                 "ALTER TABLE activity ADD COLUMN conversation_id TEXT NOT NULL DEFAULT '';",
+            )?;
+        }
+        let has_endpoint: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peers') WHERE name='endpoint')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_endpoint {
+            connection.execute_batch("ALTER TABLE peers ADD COLUMN endpoint TEXT;")?;
+        }
+        let has_share_all: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('settings') WHERE name='share_all')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_share_all {
+            connection.execute_batch(
+                "ALTER TABLE settings ADD COLUMN share_all INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
         connection.execute_batch(
@@ -192,26 +227,18 @@ impl Store {
     }
 
     pub fn settings(&self) -> Result<Settings> {
-        Ok(self.db()?.query_row(
-            "SELECT sync, notifications, close_to_tray FROM settings",
-            [],
-            |row| {
-                Ok(Settings {
-                    sync: row.get(0)?,
-                    notifications: row.get(1)?,
-                    close_to_tray: row.get(2)?,
-                })
-            },
-        )?)
+        let db = self.db()?;
+        Ok(read_settings(&db)?)
     }
 
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
         self.db()?.execute(
-            "UPDATE settings SET sync=?1, notifications=?2, close_to_tray=?3 WHERE singleton=1",
+            "UPDATE settings SET sync=?1, notifications=?2, close_to_tray=?3, share_all=?4 WHERE singleton=1",
             params![
                 settings.sync,
                 settings.notifications,
-                settings.close_to_tray
+                settings.close_to_tray,
+                settings.share_all,
             ],
         )?;
         Ok(())
@@ -220,7 +247,7 @@ impl Store {
     pub fn peers(&self) -> Result<Vec<Peer>> {
         let connection = self.db()?;
         let mut query = connection.prepare(
-            "SELECT id, name, platform, public_key, address, send_copies, apply_copies
+            "SELECT id, name, platform, public_key, address, send_copies, apply_copies, endpoint
              FROM peers ORDER BY name COLLATE NOCASE, id",
         )?;
         Ok(query
@@ -243,7 +270,8 @@ impl Store {
         &self,
         device: &Device,
         key: &[u8; 32],
-        address: SocketAddrV4,
+        address: SocketAddr,
+        endpoint: Option<&Endpoint>,
     ) -> Result<()> {
         let conn = self.db()?;
         let conflicting: bool = conn.query_row(
@@ -257,15 +285,16 @@ impl Store {
             "A saved device uses a different identity. Remove it before pairing again."
         );
         conn.execute(
-            "INSERT INTO peers (id, name, platform, public_key, address) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET name=excluded.name, platform=excluded.platform, address=excluded.address
+            "INSERT INTO peers (id, name, platform, public_key, address, endpoint) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, platform=excluded.platform, address=excluded.address,
+                 endpoint=coalesce(excluded.endpoint, peers.endpoint)
              WHERE peers.public_key=excluded.public_key",
-            params![device.id.to_string(), device.name, device.platform, key, address.to_string()],
+            params![device.id.to_string(), device.name, device.platform, key, address.to_string(), endpoint.map(ToString::to_string)],
         )?;
         Ok(())
     }
 
-    pub(crate) fn note_address(&self, peer: &Peer, address: SocketAddrV4) -> Result<()> {
+    pub(crate) fn note_address(&self, peer: &Peer, address: SocketAddr) -> Result<()> {
         if peer.address != address {
             self.db()?.execute(
                 "UPDATE peers SET address=?1 WHERE id=?2 AND public_key=?3",
@@ -287,7 +316,7 @@ impl Store {
         Ok(statement
             .query_map([RETAIN_CHECKS as i64], |row| {
                 Ok(Check {
-                    target: parse(row, 0)?,
+                    target: row.get(0)?,
                     message: row.get(1)?,
                     success: row.get(2)?,
                     at: row.get(3)?,
@@ -301,12 +330,7 @@ impl Store {
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO connection_checks (target, message, success, at) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                check.target.to_string(),
-                check.message,
-                check.success,
-                check.at
-            ],
+            params![check.target, check.message, check.success, check.at],
         )?;
         tx.execute(
             "DELETE FROM connection_checks WHERE rowid IN (
@@ -351,38 +375,77 @@ impl Store {
             rows < OUTBOX_ROWS && bytes + item.data.len() <= OUTBOX_BYTES,
             "Outbox is full. Deliver or cancel queued items first."
         );
-        let row = insert_item(&tx, item, Uuid::now_v7(), Entry::Outgoing(&peer, false))?;
+        let row = insert_item(
+            &tx,
+            item,
+            Uuid::now_v7(),
+            Entry::Outgoing(&peer, SendMode::Manual),
+        )?;
         tx.commit()?;
         Ok(row)
     }
 
     /// Returns the number queued and the number skipped because the outbox filled.
     pub fn capture(&self, item: &Item) -> Result<(usize, usize)> {
+        self.capture_if_mode(item, None)
+    }
+
+    /// A clipboard watcher can pass the mode in effect when it read the clipboard.
+    pub fn capture_if_mode(
+        &self,
+        item: &Item,
+        expected_share_all: Option<bool>,
+    ) -> Result<(usize, usize)> {
         ensure!(
-            item.kind.is_clipboard(),
+            item.kind.is_clipboard() || item.kind == Kind::File,
             "Only clipboard items sync automatically"
         );
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        if !tx.query_row("SELECT sync FROM settings", [], |row| row.get::<_, bool>(0))? {
+        let settings = read_settings(&tx)?;
+        if !settings.sync
+            || expected_share_all.is_some_and(|mode| mode != settings.share_all)
+            || item.kind == Kind::File
+                && !(settings.share_all && Item::can_broadcast_file(&item.preview))
+        {
             return Ok((0, 0));
         }
         let id = Uuid::now_v7();
-        insert_item(&tx, item, id, Entry::Local)?;
+        if item.kind.is_clipboard() {
+            insert_item(&tx, item, id, Entry::Local)?;
+        }
         let eligible = {
             let mut statement = tx.prepare(
-                "SELECT id, name, platform, public_key, address, send_copies, apply_copies
-                 FROM peers WHERE send_copies=1 ORDER BY name, id",
+                "SELECT id, name, platform, public_key, address, send_copies, apply_copies, endpoint
+                 FROM peers WHERE ?1 OR send_copies=1 ORDER BY name, id",
             )?;
             statement
-                .query_map([], read_peer)?
+                .query_map([settings.share_all], read_peer)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let (rows, bytes) = queue_usage(&tx)?;
-        let limit = (OUTBOX_ROWS - rows).min((OUTBOX_BYTES - bytes) / item.data.len());
-        let queued = eligible.len().min(limit);
+        let rows_available = OUTBOX_ROWS.saturating_sub(rows);
+        let bytes_available = OUTBOX_BYTES.saturating_sub(bytes);
+        let (queued, mode) = if settings.share_all {
+            let can_broadcast = !eligible.is_empty()
+                && rows_available >= eligible.len()
+                && bytes_available >= item.data.len();
+            if can_broadcast {
+                tx.execute(
+                    "INSERT INTO clipboard_payloads (id, data) VALUES (?1, ?2)",
+                    params![id.to_string(), item.data],
+                )?;
+            }
+            (
+                if can_broadcast { eligible.len() } else { 0 },
+                SendMode::All,
+            )
+        } else {
+            let limit = rows_available.min(bytes_available / item.data.len());
+            (eligible.len().min(limit), SendMode::Selected)
+        };
         for peer in eligible.iter().take(queued) {
-            insert_item(&tx, item, id, Entry::Outgoing(peer, true))?;
+            insert_item(&tx, item, id, Entry::Outgoing(peer, mode))?;
         }
         trim_history(&tx)?;
         tx.commit()?;
@@ -394,8 +457,9 @@ impl Store {
         let mut statement = conn.prepare(
             "WITH eligible AS (
                 SELECT a.row, a.peer_id, a.attempts, a.retry_at, a.kind FROM activity a
-                JOIN peers p ON p.id=a.peer_id
-                WHERE a.state=1 AND (a.automatic=0 OR (p.send_copies=1 AND (SELECT sync FROM settings)))
+                JOIN peers p ON p.id=a.peer_id CROSS JOIN settings s
+                WHERE a.state=1 AND (a.automatic=0 OR (s.sync AND (
+                    (a.automatic=1 AND p.send_copies) OR (a.automatic=2 AND s.share_all))))
                 AND (a.conversation_id='' OR EXISTS(SELECT 1 FROM conversations c
                     WHERE c.id=a.conversation_id AND c.peer_id=p.id AND c.public_key=p.public_key))
             )
@@ -416,21 +480,34 @@ impl Store {
     }
 
     pub(crate) fn outgoing_payload(&self, row: i64) -> Result<Option<(Header, Vec<u8>)>> {
-        Ok(self.db()?.query_row(
-            "SELECT a.id, a.kind, a.digest, a.data, a.preview FROM activity a JOIN peers p ON a.peer_id=p.id
-             WHERE a.row=?1 AND a.state=1 AND (a.automatic=0 OR (p.send_copies=1 AND (SELECT sync FROM settings)))
+        Ok(self
+            .db()?
+            .query_row(
+                "SELECT a.id, a.kind, a.digest, a.payload, a.preview FROM activity_payloads a
+             JOIN peers p ON a.peer_id=p.id CROSS JOIN settings s
+             WHERE a.row=?1 AND a.state=1 AND (a.automatic=0 OR (s.sync AND (
+                (a.automatic=1 AND p.send_copies) OR (a.automatic=2 AND s.share_all))))
              AND (a.conversation_id='' OR EXISTS(SELECT 1 FROM conversations c
                 WHERE c.id=a.conversation_id AND c.peer_id=p.id AND c.public_key=p.public_key))",
-            [row], |row| {
-                let bytes: Vec<u8> = row.get(3)?;
-                let kind = read_kind(row, 1)?;
-                let header = Header {
-                    id: parse(row, 0)?, kind, digest: row.get(2)?, size: bytes.len(),
-                    file_name: if kind == Kind::File { Some(row.get(4)?) } else { None },
-                };
-                Ok((header, bytes))
-            }
-        ).optional()?)
+                [row],
+                |row| {
+                    let bytes: Vec<u8> = row.get(3)?;
+                    let kind = read_kind(row, 1)?;
+                    let header = Header {
+                        id: parse(row, 0)?,
+                        kind,
+                        digest: row.get(2)?,
+                        size: bytes.len(),
+                        file_name: if kind == Kind::File {
+                            Some(row.get(4)?)
+                        } else {
+                            None
+                        },
+                    };
+                    Ok((header, bytes))
+                },
+            )
+            .optional()?)
     }
 
     pub(crate) fn acknowledge(&self, row: i64) -> Result<()> {
@@ -524,8 +601,8 @@ impl Store {
     pub fn history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
         let db = self.db()?;
         let mut query = db.prepare(
-            "SELECT row, direction, kind, preview, peer_name, at, length(data), state, last_error
-             FROM activity WHERE conversation_id='' ORDER BY at DESC, row DESC LIMIT ?1",
+            "SELECT row, direction, kind, preview, peer_name, at, payload_size, state, last_error
+             FROM activity_payloads WHERE conversation_id='' ORDER BY at DESC, row DESC LIMIT ?1",
         )?;
         Ok(query
             .query_map([limit.min(RETAIN_ROWS + OUTBOX_ROWS) as i64], |row| {
@@ -551,7 +628,7 @@ impl Store {
     pub fn item(&self, row: i64) -> Result<Item> {
         self.db()?
             .query_row(
-                "SELECT kind, data, digest, preview FROM activity WHERE row=?1",
+                "SELECT kind, payload, digest, preview FROM activity_payloads WHERE row=?1",
                 [row],
                 |row| {
                     Ok(Item {
@@ -649,12 +726,13 @@ fn read_peer(row: &Row<'_>) -> rusqlite::Result<Peer> {
         address: parse(row, 4)?,
         send_copies: row.get(5)?,
         apply_copies: row.get(6)?,
+        endpoint: row.get(7)?,
     })
 }
 
 fn read_peer_by_id(conn: &Connection, id: Uuid) -> rusqlite::Result<Option<Peer>> {
     conn.query_row(
-        "SELECT id, name, platform, public_key, address, send_copies, apply_copies FROM peers WHERE id=?1",
+        "SELECT id, name, platform, public_key, address, send_copies, apply_copies, endpoint FROM peers WHERE id=?1",
         [id.to_string()], read_peer,
     ).optional()
 }
@@ -662,14 +740,42 @@ fn read_peer_by_id(conn: &Connection, id: Uuid) -> rusqlite::Result<Option<Peer>
 enum Entry<'a> {
     Local,
     Incoming(&'a Peer),
-    Outgoing(&'a Peer, bool),
+    Outgoing(&'a Peer, SendMode),
+}
+
+#[derive(Clone, Copy)]
+enum SendMode {
+    Manual = 0,
+    Selected = 1,
+    All = 2,
+}
+
+fn read_settings(db: &Connection) -> rusqlite::Result<Settings> {
+    db.query_row(
+        "SELECT sync, notifications, close_to_tray, share_all FROM settings",
+        [],
+        |row| {
+            Ok(Settings {
+                sync: row.get(0)?,
+                notifications: row.get(1)?,
+                close_to_tray: row.get(2)?,
+                share_all: row.get(3)?,
+            })
+        },
+    )
 }
 
 fn insert_item(tx: &Transaction<'_>, item: &Item, id: Uuid, entry: Entry<'_>) -> Result<i64> {
-    let (direction, state, peer, automatic) = match entry {
-        Entry::Local => (0, 0, None, false),
-        Entry::Incoming(peer) => (1, 0, Some(peer), false),
-        Entry::Outgoing(peer, automatic) => (2, 1, Some(peer), automatic),
+    let (direction, state, peer, mode) = match entry {
+        Entry::Local => (0, 0, None, SendMode::Manual),
+        Entry::Incoming(peer) => (1, 0, Some(peer), SendMode::Manual),
+        Entry::Outgoing(peer, mode) => (2, 1, Some(peer), mode),
+    };
+    // An all-device copy shares one encrypted blob across the per-peer delivery rows.
+    let data = if matches!(mode, SendMode::All) {
+        &[][..]
+    } else {
+        &item.data
     };
     let kind = match item.kind {
         Kind::Text => 0,
@@ -694,7 +800,7 @@ fn insert_item(tx: &Transaction<'_>, item: &Item, id: Uuid, entry: Entry<'_>) ->
         params![
             id.to_string(), peer.map(|peer| peer.device.id.to_string()).unwrap_or_default(),
             peer.map_or("", |peer| peer.device.name.as_str()), direction, kind, item.preview,
-            item.data, item.digest, now(), state, automatic, conversation,
+            data, item.digest, now(), state, mode as i64, conversation,
         ],
     )?;
     Ok(tx.last_insert_rowid())
@@ -702,7 +808,10 @@ fn insert_item(tx: &Transaction<'_>, item: &Item, id: Uuid, entry: Entry<'_>) ->
 
 fn queue_usage(conn: &Connection) -> Result<(usize, usize)> {
     Ok(conn.query_row(
-        "SELECT count(*), coalesce(sum(length(data)), 0) FROM activity WHERE state=1",
+        "SELECT count(*), coalesce(sum(length(data)), 0) + (
+             SELECT coalesce(sum(length(data)), 0) FROM clipboard_payloads shared
+             WHERE EXISTS (SELECT 1 FROM activity WHERE automatic=2 AND id=shared.id AND state=1)
+         ) FROM activity WHERE state=1",
         [],
         |row| {
             Ok((
@@ -736,8 +845,8 @@ fn trim_history(conn: &Connection) -> Result<()> {
         "DELETE FROM activity WHERE row IN (
             SELECT row FROM (
                 SELECT row, row_number() OVER (ORDER BY at DESC, row DESC) AS position,
-                    sum(length(data)) OVER (ORDER BY at DESC, row DESC) AS bytes
-                FROM activity WHERE conversation_id='' AND state != 1
+                    sum(payload_size) OVER (ORDER BY at DESC, row DESC) AS bytes
+                FROM activity_payloads WHERE conversation_id='' AND state != 1
             ) WHERE position > ?1 OR bytes > ?2
         )",
         params![RETAIN_ROWS as i64, RETAIN_BYTES as i64],
@@ -756,12 +865,16 @@ mod tests {
         let local = Uuid::new_v4();
         let peer = Uuid::new_v4();
         let endpoint = "192.168.237.172:47473";
+        let hostname = "test-peer.tailnet.ts.net:47890";
         let message = "Legacy clipboard message with a private value";
         let private = [0xa7u8; 32];
         {
             let legacy = Connection::open(&path)?;
             legacy.execute_batch(
-                &SCHEMA.replace(",\n    conversation_id TEXT NOT NULL DEFAULT ''", ""),
+                &SCHEMA
+                    .replace(",\n    conversation_id TEXT NOT NULL DEFAULT ''", "")
+                    .replace(",\n    endpoint TEXT", "")
+                    .replace(",\n    share_all INTEGER NOT NULL DEFAULT 0", ""),
             )?;
             legacy.execute(
                 "INSERT INTO identity VALUES (1, ?1, 'Legacy', ?2)",
@@ -788,17 +901,32 @@ mod tests {
         let store = Store::open(profile.path(), "New name", &key)?;
         assert_eq!(store.device()?.id, local);
         assert_eq!(store.private_key()?, private);
+        assert!(!store.settings()?.share_all);
         assert_eq!(store.peers()?[0].address.to_string(), endpoint);
         assert_eq!(store.history(10)?[0].preview, message);
+        let old_peer = &store.peers()?[0];
+        assert!(old_peer.endpoint.is_none());
+        store.trust(
+            &old_peer.device,
+            &old_peer.public_key,
+            old_peer.address,
+            Some(&crate::parse_endpoint(hostname)?),
+        )?;
+        store.note_address(old_peer, "[fd7a:115c:a1e0::1]:47890".parse()?)?;
         store.record_check(&Check {
-            target: endpoint.parse()?,
+            target: endpoint.to_owned(),
             message: format!("Reached {endpoint}"),
             success: true,
             at: now(),
         })?;
         for filename in std::fs::read_dir(profile.path())? {
             let disk = std::fs::read(filename?.path())?;
-            for secret in [endpoint.as_bytes(), message.as_bytes(), &private] {
+            for secret in [
+                endpoint.as_bytes(),
+                hostname.as_bytes(),
+                message.as_bytes(),
+                &private,
+            ] {
                 assert!(!disk.windows(secret.len()).any(|window| window == secret));
             }
         }
@@ -808,7 +936,61 @@ mod tests {
         assert!(Store::open(profile.path(), "Wrong key", &[0x03; 32]).is_err());
         let reopened = Store::open(profile.path(), "Unused", &key)?;
         assert_eq!(reopened.device()?.id, local);
-        assert_eq!(reopened.recent_checks()?[0].target.to_string(), endpoint);
+        assert_eq!(reopened.recent_checks()?[0].target, endpoint);
+        assert_eq!(reopened.peers()?[0].endpoint.as_deref(), Some(hostname));
+        assert_eq!(
+            reopened.peers()?[0].address.to_string(),
+            "[fd7a:115c:a1e0::1]:47890"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn all_device_transfers_share_one_payload_and_pause_with_the_switch() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let store = Store::open(profile.path(), "Sender", &[7; 32])?;
+        for index in 1..=3 {
+            let device = Device {
+                id: Uuid::new_v4(),
+                name: format!("Peer {index}"),
+                platform: "linux".into(),
+            };
+            store.trust(&device, &[index; 32], "127.0.0.1:47473".parse()?, None)?;
+        }
+        let settings = Settings {
+            sync: true,
+            share_all: true,
+            ..store.settings()?
+        };
+        store.set_settings(settings)?;
+        let item = Item::text(Kind::Text, "A single shared payload")?;
+        assert_eq!(store.capture_if_mode(&item, Some(false))?, (0, 0));
+        assert_eq!(store.capture(&item)?, (3, 0));
+        {
+            let db = store.db()?;
+            assert_eq!(queue_usage(&db)?, (3, item.data.len()));
+        }
+        let due = store.due()?;
+        assert_eq!(due.len(), 3);
+        store.set_settings(Settings {
+            share_all: false,
+            ..settings
+        })?;
+        assert!(store.due()?.is_empty());
+        assert!(store.outgoing_payload(due[0].row)?.is_none());
+        store.clear_history()?;
+        store.set_settings(settings)?;
+        for delivery in due {
+            assert_eq!(store.outgoing_payload(delivery.row)?.unwrap().1, item.data);
+            store.cancel(delivery.row)?;
+        }
+        store.clear_history()?;
+        let db = store.db()?;
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM clipboard_payloads", [], |row| row
+                .get::<_, i64>(0))?,
+            0
+        );
         Ok(())
     }
 
@@ -826,7 +1008,7 @@ mod tests {
             .public
             .try_into()
             .map_err(|_| anyhow::anyhow!("Unexpected Noise key size"))?;
-        store.trust(&sender, &key, "127.0.0.1:47473".parse()?)?;
+        store.trust(&sender, &key, "127.0.0.1:47473".parse()?, None)?;
         let peer = store.authenticate(sender.id, &key)?;
         let item = Item::text(Kind::Message, "A transfer with a lost acknowledgment")?;
         let mut header = Header {

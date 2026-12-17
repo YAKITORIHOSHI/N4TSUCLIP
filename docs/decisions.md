@@ -19,7 +19,7 @@ A random installation UUID identifies each peer. The app displays an app-scoped 
 **Date** 2026-12-17  
 **Status** Accepted
 
-The listener binds IPv4 across active adapters. Discovery combines DNS-SD, per-interface UDP broadcast, and a user-initiated, bounded unicast search using the app’s discovery protocol. A direct IPv4 address remains usable when discovery traffic is filtered. The sender tries known candidates in parallel and verifies the pinned key before sending an offer. Routers that block all Wi-Fi-to-Ethernet traffic require LAN configuration changes. [DNS-SD implementation](https://docs.rs/mdns-sd/0.23.0/mdns_sd/)
+The listener binds IPv4 and IPv6 across active adapters where supported. IPv4 discovery combines DNS-SD, per-interface UDP broadcast, and a user-initiated, bounded unicast search using the app’s discovery protocol. Direct pairing accepts IP addresses and hostnames, including Tailscale addresses and MagicDNS. The sender tries known candidates in parallel and verifies the pinned key before sending an offer. [DNS-SD implementation](https://docs.rs/mdns-sd/0.23.0/mdns_sd/), [Tailscale addresses](https://tailscale.com/docs/reference/reserved-ip-addresses)
 
 ## DEC-004 · Clipboard monitoring and platform privacy
 
@@ -30,12 +30,12 @@ An independent per-user thread monitors the clipboard while the window is closed
 
 The Ubuntu GNOME session reported no Wayland clipboard data-control protocol. The app runs through XWayland on GNOME when available and offers message entry and PNG selection for clipboard operations the compositor blocks. X11 and Wayland compositors with data control use their respective clipboard paths. [Windows clipboard formats](https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats), [macOS pasteboard types](https://nspasteboard.org/), [clipboard backend](https://docs.rs/clipboard-rs/0.3.6/clipboard_rs/)
 
-## DEC-005 · LAN-only delivery scope
+## DEC-005 · LAN and VPN delivery
 
 **Date** 2026-12-17  
 **Status** Accepted
 
-The current implementation delivers over LAN and retries with a durable outbox. Supabase accounts, online presence, and relay delivery are deferred pending the user’s Supabase setup.
+The current implementation delivers over LAN and routed private networks and retries with a durable outbox. Supabase accounts, online presence, and relay delivery are deferred pending the user’s Supabase setup.
 
 ## DEC-006 · XDG login registration on Linux
 
