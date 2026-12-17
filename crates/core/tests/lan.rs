@@ -2,7 +2,7 @@ use std::{
     fs,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Barrier},
     thread,
     time::{Duration, Instant},
 };
@@ -48,6 +48,30 @@ fn accept_pair(first: &Lan, second: &Lan) -> Result<()> {
     first.answer_pair(first_request.id, true)?;
     second.answer_pair(second_request.id, true)?;
     Ok(())
+}
+
+#[test]
+fn opens_independent_encrypted_profiles_concurrently() -> Result<()> {
+    let root = tempdir()?;
+    let ready = Barrier::new(12);
+    thread::scope(|scope| -> Result<()> {
+        let workers: Vec<_> = (0..12)
+            .map(|index| {
+                let profile = root.path().join(index.to_string());
+                let ready = &ready;
+                scope.spawn(move || -> Result<()> {
+                    ready.wait();
+                    let store = Store::open(&profile, "Test device", &[7; 32])?;
+                    assert_eq!(store.device()?.name, "Test device");
+                    Ok(())
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("profile worker stopped")?;
+        }
+        Ok(())
+    })
 }
 
 #[test]

@@ -3,6 +3,7 @@ use std::{
     fs::{File, OpenOptions},
     io::Read,
     path::Path,
+    sync::Mutex,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -12,6 +13,15 @@ use zeroize::Zeroizing;
 
 const DATABASE: &str = "n4tsuclip.sqlite3";
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
+
+pub(crate) fn connect(path: &Path) -> Result<Connection> {
+    // Serialize opens because SQLite can report ready before SQLCipher finishes process initialization.
+    static OPEN_LOCK: Mutex<()> = Mutex::new(());
+    let _lock = OPEN_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Local storage initialization is unavailable"))?;
+    Connection::open(path).context("Open local database")
+}
 
 enum Format {
     Empty,
@@ -74,7 +84,7 @@ pub(crate) fn open(directory: &Path, key: &[u8; 32]) -> Result<Connection> {
 }
 
 fn open_keyed(path: &Path, key: &str) -> Result<Connection> {
-    let connection = Connection::open(path)?;
+    let connection = connect(path)?;
     let version: String = connection
         .query_row("PRAGMA cipher_version", [], |row| row.get(0))
         .context("SQLCipher is required for local storage")?;
@@ -82,7 +92,9 @@ fn open_keyed(path: &Path, key: &str) -> Result<Connection> {
         !version.is_empty(),
         "SQLCipher is required for local storage"
     );
-    connection.key::<&str, _>(None, key.as_bytes(), false)?;
+    connection
+        .key::<&str, _>(None, key.as_bytes(), false)
+        .context("Set the local database encryption key")?;
     connection.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cipher_memory_security=ON;")?;
     connection
         .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
@@ -97,7 +109,7 @@ fn migrate(directory: &Path, path: &Path, key: &str) -> Result<()> {
         .to_str()
         .context("Invalid cache migration path")?;
     {
-        let source = Connection::open(path)?;
+        let source = connect(path)?;
         source.execute_batch("PRAGMA temp_store=MEMORY;")?;
         let mode: String = source.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
         ensure!(

@@ -943,7 +943,7 @@ mod tests {
         let message = "Legacy clipboard message with a private value";
         let private = [0xa7u8; 32];
         {
-            let legacy = Connection::open(&path)?;
+            let legacy = storage::connect(&path)?;
             legacy.execute_batch(
                 &SCHEMA
                     .replace(",\n    conversation_id TEXT NOT NULL DEFAULT ''", "")
