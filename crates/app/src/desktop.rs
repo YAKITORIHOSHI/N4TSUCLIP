@@ -1,0 +1,419 @@
+use std::{
+    fs::{self, DirBuilder, File, OpenOptions},
+    path::Path,
+    sync::mpsc,
+    thread,
+};
+
+use anyhow::{Context, Result};
+use eframe::egui;
+
+pub const APP_NAME: &str = "N4TSUCLIP";
+pub const APP_ID: &str = "com.natsuki.n4tsuclip";
+
+pub enum DesktopEvent {
+    Feedback(String, bool),
+    Lan(n4tsuclip_core::Event),
+    #[cfg(target_os = "windows")]
+    NetworkProfiles(String),
+    Open,
+    ToggleSync,
+    Quit,
+}
+
+pub fn signal(sender: &mpsc::Sender<DesktopEvent>, ctx: &egui::Context, event: DesktopEvent) {
+    if sender.send(event).is_ok() {
+        ctx.request_repaint();
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn read_network_profiles(sender: mpsc::Sender<DesktopEvent>, ctx: egui::Context) {
+    use std::{
+        collections::BTreeSet, os::windows::process::CommandExt, path::PathBuf, process::Command,
+    };
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    thread::spawn(move || {
+        let profiles = std::env::var_os("SystemRoot")
+            .and_then(|root| {
+                Command::new(
+                    PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+                )
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-NetConnectionProfile | Select-Object -ExpandProperty NetworkCategory",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()
+            })
+            .filter(|output| output.status.success())
+            .map(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|value| matches!(*value, "Public" | "Private" | "DomainAuthenticated"))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "Unavailable".into());
+        signal(&sender, &ctx, DesktopEvent::NetworkProfiles(profiles));
+    });
+}
+
+pub fn instance_lock(directory: &Path, background: bool) -> Result<Option<File>> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(directory)
+        .context("Create application data directory")?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("instance.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            if !background {
+                fs::write(directory.join("show-request"), b"show")?;
+            }
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub fn auto_launch(extra_args: &[String]) -> Result<auto_launch::AutoLaunch> {
+    let executable = std::env::current_exe()?;
+    let mut args = vec!["--background"];
+    args.extend(extra_args.iter().map(String::as_str));
+    let mut builder = auto_launch::AutoLaunchBuilder::new();
+    builder
+        .set_app_name(APP_NAME)
+        .set_app_path(
+            executable
+                .to_str()
+                .context("Executable path is not Unicode")?,
+        )
+        .set_args(&args);
+    #[cfg(target_os = "macos")]
+    builder.set_macos_launch_mode(auto_launch::MacOSLaunchMode::LaunchAgent);
+    Ok(builder.build()?)
+}
+
+#[cfg(target_os = "linux")]
+pub fn auto_launch(extra_args: &[String]) -> Result<autostart::Entry> {
+    autostart::Entry::new(extra_args)
+}
+
+#[cfg(target_os = "linux")]
+mod autostart {
+    use std::{
+        io::{ErrorKind, Write},
+        path::PathBuf,
+    };
+
+    use super::*;
+
+    pub struct Entry {
+        path: PathBuf,
+        exec: String,
+    }
+
+    impl Entry {
+        pub fn new(extra_args: &[String]) -> Result<Self> {
+            let directories =
+                directories::BaseDirs::new().context("Locate the XDG config directory")?;
+            let executable = std::env::current_exe()?;
+            let executable = executable
+                .to_str()
+                .context("Executable path is not Unicode")?;
+            let exec = [executable, "--background"]
+                .into_iter()
+                .chain(extra_args.iter().map(String::as_str))
+                .map(quote_argument)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let path = directories
+                .config_dir()
+                .join("autostart")
+                .join("N4TSUCLIP.desktop");
+            Ok(Self { path, exec })
+        }
+
+        pub fn is_enabled(&self) -> Result<bool> {
+            match fs::read_to_string(&self.path) {
+                Ok(content) => Ok(!content.lines().any(|line| {
+                    matches!(
+                        line.trim(),
+                        "Hidden=true" | "X-GNOME-Autostart-enabled=false"
+                    )
+                })),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        }
+
+        pub fn enable(&self) -> Result<()> {
+            let directory = self
+                .path
+                .parent()
+                .context("Locate the XDG autostart directory")?;
+            fs::create_dir_all(directory)?;
+            let mut file = tempfile::NamedTempFile::new_in(directory)?;
+            writeln!(
+                file,
+                "[Desktop Entry]\nType=Application\nName=N4TSUCLIP\nExec={}\nTerminal=false\nStartupNotify=false",
+                self.exec
+            )?;
+            file.as_file().sync_all()?;
+            file.persist(&self.path)?;
+            Ok(())
+        }
+
+        pub fn disable(&self) -> Result<()> {
+            match fs::remove_file(&self.path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            }
+        }
+    }
+
+    fn quote_argument(argument: &str) -> String {
+        let mut quoted = String::from("\"");
+        for ch in argument.chars() {
+            match ch {
+                '\\' => quoted.push_str(r"\\\\"),
+                '"' | '\x60' | '$' => {
+                    quoted.push_str(r"\\");
+                    quoted.push(ch);
+                }
+                '%' => quoted.push_str("%%"),
+                '\n' => quoted.push_str(r"\n"),
+                '\r' => quoted.push_str(r"\r"),
+                '\t' => quoted.push_str(r"\t"),
+                _ => quoted.push(ch),
+            }
+        }
+        quoted.push('"');
+        quoted
+    }
+}
+
+pub struct Notifier(mpsc::SyncSender<(&'static str, String)>);
+
+impl Notifier {
+    pub fn new() -> Self {
+        let (send, receive) = mpsc::sync_channel::<(&'static str, String)>(8);
+        thread::spawn(move || {
+            for (summary, body) in receive {
+                let mut notification = notify_rust::Notification::new();
+                notification.appname(APP_NAME).summary(summary).body(&body);
+                #[cfg(target_os = "linux")]
+                notification.icon("edit-paste");
+                if let Err(error) = notification.show() {
+                    eprintln!("N4TSUCLIP notification · {error}");
+                }
+            }
+        });
+        Self(send)
+    }
+
+    pub fn show(&self, summary: &'static str, body: String) {
+        let _ = self.0.try_send((summary, body));
+    }
+}
+
+pub fn icon_pixels() -> Vec<u8> {
+    let mut data = vec![0; 64 * 64 * 4];
+    for y in 0..64_i32 {
+        for x in 0..64_i32 {
+            let dx = (x - x.clamp(13, 50)).abs();
+            let dy = (y - y.clamp(13, 50)).abs();
+            if dx * dx + dy * dy > 12 * 12 {
+                continue;
+            }
+            let cell = (y as usize * 64 + x as usize) * 4;
+            let outline = (18..46).contains(&x)
+                && (21..49).contains(&y)
+                && (x <= 20 || x >= 43 || y >= 46 || y <= 23);
+            let tab = (24..40).contains(&x) && (16..27).contains(&y);
+            let lines = (25..39).contains(&x) && ((32..35).contains(&y) || (39..42).contains(&y));
+            let color = if outline || tab || lines {
+                [241, 239, 255, 255]
+            } else {
+                [116, 109, 220, 255]
+            };
+            data[cell..cell + 4].copy_from_slice(&color);
+        }
+    }
+    data
+}
+
+#[cfg(target_os = "linux")]
+mod tray {
+    use ksni::blocking::TrayMethods;
+
+    use super::*;
+
+    pub struct Tray(ksni::blocking::Handle<Menu>);
+
+    struct Menu {
+        sender: mpsc::Sender<DesktopEvent>,
+        ctx: egui::Context,
+        syncing: bool,
+    }
+
+    impl ksni::Tray for Menu {
+        fn id(&self) -> String {
+            APP_ID.into()
+        }
+        fn title(&self) -> String {
+            APP_NAME.into()
+        }
+
+        fn activate(&mut self, _: i32, _: i32) {
+            signal(&self.sender, &self.ctx, DesktopEvent::Open);
+        }
+
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            let mut pixels = icon_pixels();
+            for color in pixels.as_chunks_mut::<4>().0 {
+                color.rotate_right(1);
+            }
+            vec![ksni::Icon {
+                width: 64,
+                height: 64,
+                data: pixels,
+            }]
+        }
+
+        fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+            use ksni::menu::{MenuItem, StandardItem};
+            vec![
+                StandardItem {
+                    label: "Open N4TSUCLIP".into(),
+                    activate: Box::new(|menu: &mut Self| {
+                        signal(&menu.sender, &menu.ctx, DesktopEvent::Open)
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: sync_label(self.syncing).into(),
+                    activate: Box::new(|menu: &mut Self| {
+                        signal(&menu.sender, &menu.ctx, DesktopEvent::ToggleSync)
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+                StandardItem {
+                    label: "Quit".into(),
+                    activate: Box::new(|menu: &mut Self| {
+                        signal(&menu.sender, &menu.ctx, DesktopEvent::Quit)
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            ]
+        }
+    }
+
+    impl Tray {
+        pub fn new(
+            sender: mpsc::Sender<DesktopEvent>,
+            ctx: egui::Context,
+            syncing: bool,
+        ) -> Result<Self> {
+            Ok(Self(
+                Menu {
+                    sender,
+                    ctx,
+                    syncing,
+                }
+                .spawn()?,
+            ))
+        }
+
+        pub fn update_sync(&self, syncing: bool) {
+            self.0.update(|menu| menu.syncing = syncing);
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod tray {
+    use tray_icon::{
+        Icon, TrayIcon, TrayIconBuilder,
+        menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+    };
+
+    use super::*;
+
+    pub struct Tray {
+        _icon: TrayIcon,
+        toggle: MenuItem,
+    }
+
+    impl Tray {
+        pub fn new(
+            sender: mpsc::Sender<DesktopEvent>,
+            ctx: egui::Context,
+            syncing: bool,
+        ) -> Result<Self> {
+            let menu = Menu::new();
+            let open = MenuItem::with_id("open", "Open N4TSUCLIP", true, None);
+            let toggle = MenuItem::with_id("sync", sync_label(syncing), true, None);
+            let quit = MenuItem::with_id("quit", "Quit", true, None);
+            menu.append_items(&[&open, &toggle, &PredefinedMenuItem::separator(), &quit])?;
+            let icon = TrayIconBuilder::new()
+                .with_tooltip(APP_NAME)
+                .with_menu(Box::new(menu))
+                .with_icon(Icon::from_rgba(icon_pixels(), 64, 64)?)
+                .build()?;
+            MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
+                let event = match event.id.0.as_str() {
+                    "open" => DesktopEvent::Open,
+                    "sync" => DesktopEvent::ToggleSync,
+                    "quit" => DesktopEvent::Quit,
+                    _ => return,
+                };
+                signal(&sender, &ctx, event);
+            })));
+            Ok(Self {
+                _icon: icon,
+                toggle,
+            })
+        }
+
+        pub fn update_sync(&self, syncing: bool) {
+            self.toggle.set_text(sync_label(syncing));
+        }
+    }
+}
+
+fn sync_label(syncing: bool) -> &'static str {
+    if syncing {
+        "Pause clipboard sync"
+    } else {
+        "Resume clipboard sync"
+    }
+}
+
+pub use tray::Tray;

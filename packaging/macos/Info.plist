@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>N4TSUCLIP</string>
+    <key>CFBundleDisplayName</key>
+    <string>N4TSUCLIP</string>
+    <key>CFBundleExecutable</key>
+    <string>n4tsuclip</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.natsuki.n4tsuclip</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>N4TSUCLIP finds paired devices and sends encrypted clipboard items and messages on your local network.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_n4tsuclip._tcp</string>
+    </array>
+</dict>
+</plist>

@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="E2E1B9F5-7367-4131-A962-6A43E8140590"
+           Name="N4TSUCLIP" Manufacturer="N4TSUCLIP" Version="0.1.3" Language="1033"
+           UpgradeCode="462BF262-A1BD-4743-9CED-2F9A93492423">
+    <Package Description="N4TSUCLIP Windows x64 Installer"
+             InstallerVersion="500" Compressed="yes" InstallScope="perUser" />
+    <Media Id="1" Cabinet="n4tsuclip.cab" EmbedCab="yes" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of N4TSUCLIP is already installed." />
+    <InstallExecuteSequence>
+      <RemoveExistingProducts Sequence="1501" />
+    </InstallExecuteSequence>
+
+    <Icon Id="N4TSUCLIP.ico" SourceFile="n4tsuclip.ico" />
+    <Property Id="ARPPRODUCTICON" Value="N4TSUCLIP.ico" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="UserProgramsDirectory" Name="Programs">
+          <Directory Id="ApplicationDirectory" Name="N4TSUCLIP">
+            <Component Id="Executable" Guid="9686D0DC-37ED-468A-9935-C2159CE8B64D" Win64="yes">
+              <File Id="N4TSUCLIPExe" Name="N4TSUCLIP.exe" Source="../../LAUNCHER/WINDOWS.exe" />
+              <RegistryValue Root="HKCU" Key="Software\N4TSUCLIP\Installer" Name="Executable"
+                             Type="string" Value="[#N4TSUCLIPExe]" KeyPath="yes" />
+              <RemoveFolder Id="RemoveApplicationDirectory" On="uninstall" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="StartMenuShortcut" Guid="9527038E-83CB-4D47-9FAB-490C7DA04502" Win64="yes">
+          <Shortcut Id="LaunchN4TSUCLIP" Name="N4TSUCLIP" Description="N4TSUCLIP"
+                    Target="[#N4TSUCLIPExe]" WorkingDirectory="ApplicationDirectory"
+                    Icon="N4TSUCLIP.ico" IconIndex="0" />
+          <RegistryValue Root="HKCU" Key="Software\N4TSUCLIP\Installer" Name="StartMenuShortcut"
+                         Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+
+    <Feature Id="N4TSUCLIP" Title="N4TSUCLIP" Level="1">
+      <ComponentRef Id="Executable" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+    <UIRef Id="N4TSUCLIPSetup" />
+  </Product>
+
+  <Fragment>
+    <UI Id="N4TSUCLIPSetup">
+      <TextStyle Id="SetupText" FaceName="Tahoma" Size="9" />
+      <TextStyle Id="SetupHeading" FaceName="Tahoma" Size="14" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="SetupText" />
+
+      <!-- wixl uses the first authored control as the start of keyboard navigation. -->
+      <Dialog Id="ReadyToInstall" Width="325" Height="151" Title="[ProductName] Setup">
+        <Control Id="Install" Type="PushButton" X="173" Y="125" Width="62" Height="17"
+                 Default="yes" Text="Install">
+          <Publish Event="EndDialog" Value="Return">1</Publish>
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="246" Y="125" Width="62" Height="17"
+                 Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit">1</Publish>
+        </Control>
+        <Control Id="Heading" Type="Text" X="17" Y="16" Width="291" Height="22"
+                 Text="{\SetupHeading}Install [ProductName]" />
+        <Control Id="Description" Type="Text" X="17" Y="53" Width="291" Height="42"
+                 Text="Setup installs [ProductName] for your Windows account and adds it to the Start menu." />
+        <Control Id="Divider" Type="Line" X="0" Y="115" Width="325" Height="0" />
+      </Dialog>
+
+      <Dialog Id="AlreadyInstalled" Width="325" Height="151" Title="[ProductName] Setup">
+        <Control Id="Close" Type="PushButton" X="246" Y="125" Width="62" Height="17"
+                 Default="yes" Cancel="yes" Text="Close">
+          <Publish Event="EndDialog" Value="Exit">1</Publish>
+        </Control>
+        <Control Id="Repair" Type="PushButton" X="173" Y="125" Width="62" Height="17" Text="Repair">
+          <Publish Event="ReinstallMode" Value="amus" Order="1">1</Publish>
+          <Publish Event="Reinstall" Value="All" Order="2">1</Publish>
+          <Publish Event="EndDialog" Value="Return" Order="3">1</Publish>
+        </Control>
+        <Control Id="Heading" Type="Text" X="17" Y="16" Width="291" Height="22"
+                 Text="{\SetupHeading}[ProductName] is installed" />
+        <Control Id="Description" Type="Text" X="17" Y="53" Width="291" Height="49"
+                 Text="Open [ProductName] from Start. Select Repair to reinstall the app files and shortcut." />
+        <Control Id="Divider" Type="Line" X="0" Y="115" Width="325" Height="0" />
+      </Dialog>
+
+      <Dialog Id="SetupComplete" Width="325" Height="151" Title="[ProductName] Setup">
+        <Control Id="Finish" Type="PushButton" X="246" Y="125" Width="62" Height="17"
+                 Default="yes" Cancel="yes" Text="Finish">
+          <Publish Event="EndDialog" Value="Return">1</Publish>
+        </Control>
+        <Control Id="Heading" Type="Text" X="17" Y="16" Width="291" Height="22"
+                 Text="{\SetupHeading}Setup complete" />
+        <Control Id="Description" Type="Text" X="17" Y="53" Width="291" Height="42"
+                 Text="Open [ProductName] from the Start menu." />
+        <Control Id="Divider" Type="Line" X="0" Y="115" Width="325" Height="0" />
+      </Dialog>
+
+      <Dialog Id="SetupFailed" Width="325" Height="151" Title="[ProductName] Setup">
+        <Control Id="Close" Type="PushButton" X="246" Y="125" Width="62" Height="17"
+                 Default="yes" Cancel="yes" Text="Close">
+          <Publish Event="EndDialog" Value="Exit">1</Publish>
+        </Control>
+        <Control Id="Heading" Type="Text" X="17" Y="16" Width="291" Height="22"
+                 Text="{\SetupHeading}Setup could not finish" />
+        <Control Id="Description" Type="Text" X="17" Y="53" Width="291" Height="42"
+                 Text="Windows Installer encountered a problem while setting up [ProductName]." />
+        <Control Id="Divider" Type="Line" X="0" Y="115" Width="325" Height="0" />
+      </Dialog>
+
+      <InstallUISequence>
+        <Show Dialog="ReadyToInstall" Sequence="1280">NOT Installed AND NOT REMOVE AND UILevel &gt;= 5</Show>
+        <Show Dialog="AlreadyInstalled" Sequence="1281">Installed AND NOT REMOVE AND NOT REINSTALL AND UILevel &gt;= 5</Show>
+        <Show Dialog="SetupComplete" OnExit="success">NOT REMOVE AND UILevel &gt;= 5</Show>
+        <Show Dialog="SetupFailed" OnExit="error">UILevel &gt;= 5</Show>
+      </InstallUISequence>
+    </UI>
+  </Fragment>
+</Wix>

@@ -1,0 +1,271 @@
+use std::{
+    io::Cursor,
+    net::SocketAddrV4,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Result, ensure};
+use image::{DynamicImage, ImageDecoder, Limits, codecs::png::PngDecoder};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_PIXELS: u64 = 12_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    Text,
+    Image,
+    Message,
+    Chat,
+    File,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Clipboard text",
+            Self::Image => "Image",
+            Self::Message | Self::Chat => "Message",
+            Self::File => "File",
+        }
+    }
+
+    pub fn is_clipboard(self) -> bool {
+        matches!(self, Self::Text | Self::Image)
+    }
+
+    pub(crate) fn is_conversation(self) -> bool {
+        matches!(self, Self::Chat | Self::File)
+    }
+
+    pub(crate) fn limit(self) -> usize {
+        match self {
+            Self::Image => MAX_IMAGE_BYTES,
+            Self::Text | Self::Message | Self::Chat => MAX_TEXT_BYTES,
+            Self::File => MAX_FILE_BYTES,
+        }
+    }
+}
+
+pub struct Item {
+    pub(crate) kind: Kind,
+    pub(crate) data: Vec<u8>,
+    pub(crate) digest: [u8; 32],
+    pub(crate) preview: String,
+}
+
+impl Item {
+    pub fn text(kind: Kind, text: impl Into<String>) -> Result<Self> {
+        ensure!(
+            matches!(kind, Kind::Text | Kind::Message | Kind::Chat),
+            "Text requires a text or message kind"
+        );
+        Self::new(kind, text.into().into_bytes())
+    }
+
+    pub fn png(bytes: Vec<u8>) -> Result<Self> {
+        Self::new(Kind::Image, bytes)
+    }
+
+    pub fn file(name: &str, data: Vec<u8>) -> Result<Self> {
+        ensure!(
+            valid_file_name(name),
+            "Enter a valid file name up to 255 bytes"
+        );
+        ensure!(data.len() <= MAX_FILE_BYTES, "File exceeds 64 MiB");
+        Ok(Self {
+            kind: Kind::File,
+            digest: *blake3::hash(&data).as_bytes(),
+            data,
+            preview: name.to_owned(),
+        })
+    }
+
+    pub(crate) fn new(kind: Kind, data: Vec<u8>) -> Result<Self> {
+        ensure!(!data.is_empty(), "This clipboard item is empty");
+        ensure!(
+            data.len() <= kind.limit(),
+            "{} exceeds the size limit",
+            kind.label()
+        );
+        let preview = match kind {
+            Kind::Image => {
+                let decoded = decode_png(&data)?;
+                format!("PNG image · {} × {}", decoded.width(), decoded.height())
+            }
+            Kind::Text | Kind::Message | Kind::Chat => {
+                let text = std::str::from_utf8(&data)?;
+                ensure!(
+                    kind == Kind::Text || !text.trim().is_empty(),
+                    "Write a message first"
+                );
+                let mut preview = String::new();
+                for word in text.split_whitespace() {
+                    if !preview.is_empty() {
+                        preview.push(' ');
+                    }
+                    preview.extend(word.chars().filter(|ch| !ch.is_control()).take(161));
+                    if preview.chars().count() > 160 {
+                        preview = preview.chars().take(160).collect();
+                        preview.push('…');
+                        break;
+                    }
+                }
+                if preview.is_empty() {
+                    preview = "Whitespace".to_owned();
+                }
+                preview
+            }
+            Kind::File => anyhow::bail!("A file requires a name"),
+        };
+        let digest = *blake3::hash(&data).as_bytes();
+        Ok(Self {
+            kind,
+            data,
+            digest,
+            preview,
+        })
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+}
+
+pub(crate) fn valid_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !matches!(name, "." | "..")
+        && !name.chars().any(|ch| {
+            ch.is_control()
+                || matches!(ch, '/' | '\\' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
+pub fn decode_png(bytes: &[u8]) -> Result<DynamicImage> {
+    ensure!(bytes.len() <= MAX_IMAGE_BYTES, "PNG exceeds 20 MiB");
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    let decoder = PngDecoder::with_limits(Cursor::new(bytes), limits)?;
+    let (width, height) = decoder.dimensions();
+    ensure!(
+        u64::from(width) * u64::from(height) <= MAX_PIXELS,
+        "PNG exceeds 12 megapixels"
+    );
+    Ok(DynamicImage::from_decoder(decoder)?)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Device {
+    pub id: Uuid,
+    pub name: String,
+    pub platform: String,
+}
+
+impl Device {
+    pub(crate) fn valid(&self) -> bool {
+        !self.id.is_nil() && valid_name(&self.name) && valid_name(&self.platform)
+    }
+}
+
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= 96
+        && !name.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
+#[derive(Clone, Debug)]
+pub struct Peer {
+    pub device: Device,
+    pub address: SocketAddrV4,
+    pub send_copies: bool,
+    pub apply_copies: bool,
+    pub(crate) public_key: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Settings {
+    pub sync: bool,
+    pub notifications: bool,
+    pub close_to_tray: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Local,
+    Incoming,
+    Outgoing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferState {
+    Saved,
+    Queued,
+    Sent,
+    Cancelled,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoryEntry {
+    pub row: i64,
+    pub direction: Direction,
+    pub kind: Kind,
+    pub preview: String,
+    pub peer_name: String,
+    pub at: i64,
+    pub size: usize,
+    pub state: TransferState,
+    pub last_error: Option<String>,
+}
+
+pub enum ConversationContent {
+    Text(String),
+    File { name: String, size: usize },
+}
+
+pub struct ConversationEntry {
+    pub row: i64,
+    pub outgoing: bool,
+    pub content: ConversationContent,
+    pub at: i64,
+    pub state: TransferState,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Check {
+    pub target: SocketAddrV4,
+    pub message: String,
+    pub success: bool,
+    pub at: i64,
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Stats {
+    pub clips: u64,
+    pub sent: u64,
+    pub received: u64,
+    pub queued: u64,
+}
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}

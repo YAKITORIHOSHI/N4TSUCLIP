@@ -1,0 +1,384 @@
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use aes_siv::{KeyInit, siv::Aes256Siv};
+use anyhow::{Context, Result, anyhow, ensure};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use curve25519_dalek::montgomery::MontgomeryPoint;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
+use tempfile::NamedTempFile;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{ConversationContent, ConversationEntry, Kind, Peer, wire::Header};
+
+const ARCHIVE_FORMAT: &[u8] = b"N4TSUCLIP conversation archive v1";
+const ARCHIVE_DIRECTORY: &str = "conversations";
+
+struct ConversationKey {
+    id: String,
+    local: Uuid,
+    peer: Uuid,
+    secret: Zeroizing<[u8; 64]>,
+}
+
+impl ConversationKey {
+    fn derive(conn: &Connection, peer: Uuid, public_key: [u8; 32]) -> Result<Self> {
+        let (local, private_key): (String, [u8; 32]) = conn.query_row(
+            "SELECT id, private_key FROM identity WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let local: Uuid = local.parse()?;
+        let private_key = Zeroizing::new(private_key);
+        let local_public = MontgomeryPoint::mul_base_clamped(*private_key);
+        let agreement = MontgomeryPoint(public_key).mul_clamped(*private_key);
+        let shared = Zeroizing::new(agreement.to_bytes());
+        ensure!(
+            shared.iter().any(|byte| *byte != 0),
+            "Invalid conversation identity"
+        );
+
+        let mut parties = [(local, local_public.to_bytes()), (peer, public_key)];
+        parties.sort_unstable();
+        let mut derivation = blake3::Hasher::new_derive_key("N4TSUCLIP conversation keys v1");
+        derivation.update(shared.as_ref());
+        for (id, public) in parties {
+            derivation.update(id.as_bytes());
+            derivation.update(&public);
+        }
+        let mut derived = derivation.finalize_xof();
+        let mut secret = Zeroizing::new([0; 64]);
+        let mut identifier = [0; 16];
+        derived.fill(secret.as_mut());
+        derived.fill(&mut identifier);
+        Ok(Self {
+            id: URL_SAFE_NO_PAD.encode(identifier),
+            local,
+            peer,
+            secret,
+        })
+    }
+}
+
+fn path(directory: &Path, id: &str) -> PathBuf {
+    directory.join(ARCHIVE_DIRECTORY).join(format!("{id}.json"))
+}
+
+pub(crate) fn register(conn: &Connection, peer: &Peer) -> Result<String> {
+    if let Some(id) = thread_id(conn, peer)? {
+        return Ok(id);
+    }
+    let key = ConversationKey::derive(conn, peer.device.id, peer.public_key)?;
+    conn.execute(
+        "INSERT INTO conversations (id, peer_id, public_key) VALUES (?1, ?2, ?3)",
+        params![key.id, peer.device.id.to_string(), peer.public_key],
+    )?;
+    Ok(key.id)
+}
+
+fn thread_id(conn: &Connection, peer: &Peer) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM conversations WHERE peer_id=?1 AND public_key=?2",
+            params![peer.device.id.to_string(), peer.public_key],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub(crate) fn already_received(conn: &Connection, peer: &Peer, header: &Header) -> Result<bool> {
+    let saved = conn
+        .query_row(
+            "SELECT a.digest, a.kind, a.preview, length(a.data)
+         FROM activity a JOIN conversations c ON a.conversation_id=c.id
+         WHERE c.peer_id=?1 AND c.public_key=?2 AND a.id=?3 AND a.direction=1",
+            params![
+                peer.device.id.to_string(),
+                peer.public_key,
+                header.id.to_string()
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, [u8; 32]>(0)?,
+                    crate::store::read_kind(row, 1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)? as usize,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((digest, kind, name, size)) = saved else {
+        return Ok(false);
+    };
+    ensure!(
+        digest == header.digest
+            && kind == header.kind
+            && size == header.size
+            && (kind != Kind::File || header.file_name.as_deref() == Some(name.as_str())),
+        "Transfer ID was already used with different data"
+    );
+    Ok(true)
+}
+
+pub(crate) fn mark_dirty(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute("UPDATE conversations SET dirty=1 WHERE id=?1", [id])?;
+    Ok(())
+}
+
+pub(crate) fn archive(conn: &Connection, directory: &Path, peer: &Peer) -> Result<Option<PathBuf>> {
+    let ready: Option<String> = conn
+        .query_row(
+            "SELECT id FROM conversations WHERE peer_id=?1 AND public_key=?2 AND dirty=0",
+            params![peer.device.id.to_string(), peer.public_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(ready
+        .map(|id| path(directory, &id))
+        .filter(|file| file.is_file()))
+}
+
+fn content(row: &Row<'_>) -> rusqlite::Result<ConversationContent> {
+    match crate::store::read_kind(row, 3)? {
+        Kind::Chat => Ok(ConversationContent::Text(row.get(4)?)),
+        Kind::File => Ok(ConversationContent::File {
+            name: row.get(5)?,
+            size: row.get::<_, i64>(6)? as usize,
+        }),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
+pub(crate) fn messages(
+    conn: &Connection,
+    peer: &Peer,
+    limit: usize,
+) -> Result<Vec<ConversationEntry>> {
+    let Some(id) = thread_id(conn, peer)? else {
+        return Ok(Vec::new());
+    };
+    let mut statement = conn.prepare(
+        "SELECT row, id, direction, kind, CASE WHEN kind=3 THEN CAST(data AS TEXT) END,
+            preview, length(data), state, last_error
+         FROM activity WHERE conversation_id=?1 ORDER BY id DESC, row DESC LIMIT ?2",
+    )?;
+    let mut entries = Vec::new();
+    let mut rows = statement.query(params![id, limit as i64])?;
+    while let Some(row) = rows.next()? {
+        let id: Uuid = crate::store::parse(row, 1)?;
+        let seconds = id
+            .get_timestamp()
+            .context("Invalid conversation timestamp")?
+            .to_unix()
+            .0;
+        entries.push(ConversationEntry {
+            row: row.get(0)?,
+            outgoing: row.get::<_, u8>(2)? == 2,
+            content: content(row)?,
+            at: seconds as i64,
+            state: crate::store::read_state(row, 7)?,
+            last_error: row.get(8)?,
+        });
+    }
+    entries.reverse();
+    Ok(entries)
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ArchiveContent {
+    Text {
+        text: String,
+    },
+    File {
+        name: String,
+        size: usize,
+        digest: String,
+    },
+}
+
+#[derive(Serialize)]
+struct ArchiveEntry {
+    id: Uuid,
+    sender: Uuid,
+    #[serde(flatten)]
+    content: ArchiveContent,
+}
+
+#[derive(Serialize)]
+struct Envelope {
+    version: u8,
+    cipher: &'static str,
+    ciphertext: String,
+}
+
+fn write_archive(conn: &Connection, destination: &Path, key: &ConversationKey) -> Result<()> {
+    let mut statement = conn.prepare(
+        "SELECT row, id, direction, kind, CASE WHEN kind=3 THEN CAST(data AS TEXT) END,
+            preview, length(data), digest
+         FROM activity
+         WHERE conversation_id=?1 AND state IN (0, 2)
+         ORDER BY id, CASE WHEN direction=1 THEN ?2 ELSE ?3 END",
+    )?;
+    let mut rows = statement.query(params![key.id, key.peer.to_string(), key.local.to_string()])?;
+    let mut plain = Zeroizing::new(vec![b'[']);
+    while let Some(row) = rows.next()? {
+        if plain.len() > 1 {
+            plain.push(b',');
+        }
+        let entry = ArchiveEntry {
+            id: crate::store::parse(row, 1)?,
+            sender: if row.get::<_, u8>(2)? == 1 {
+                key.peer
+            } else {
+                key.local
+            },
+            content: match content(row)? {
+                ConversationContent::Text(text) => ArchiveContent::Text { text },
+                ConversationContent::File { name, size } => ArchiveContent::File {
+                    name,
+                    size,
+                    digest: STANDARD.encode(row.get::<_, [u8; 32]>(7)?),
+                },
+            },
+        };
+        serde_json::to_writer(&mut *plain, &entry)?;
+    }
+    plain.push(b']');
+    let ciphertext = Aes256Siv::new_from_slice(key.secret.as_ref())
+        .map_err(|_| anyhow!("Invalid conversation encryption key"))?
+        .encrypt([ARCHIVE_FORMAT, key.id.as_bytes()], &plain)
+        .map_err(|_| anyhow!("Encrypt conversation archive"))?;
+    let folder = destination
+        .parent()
+        .context("Missing conversation archive directory")?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(folder)?;
+    let mut staged = NamedTempFile::new_in(folder)?;
+    serde_json::to_writer(
+        staged.as_file_mut(),
+        &Envelope {
+            version: 1,
+            cipher: "AES-256-SIV",
+            ciphertext: STANDARD.encode(ciphertext),
+        },
+    )?;
+    staged.write_all(b"\n")?;
+    staged.as_file().sync_all()?;
+    staged.persist(destination)?;
+    #[cfg(unix)]
+    fs::File::open(folder)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn flush(conn: &Connection, directory: &Path) -> Result<()> {
+    let mut statement =
+        conn.prepare("SELECT id, peer_id, public_key FROM conversations WHERE dirty=1")?;
+    let pending = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                crate::store::parse(row, 1)?,
+                row.get::<_, [u8; 32]>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut failure = None;
+    for (id, peer, public_key) in pending {
+        let result = (|| {
+            let key = ConversationKey::derive(conn, peer, public_key)?;
+            ensure!(key.id == id, "Conversation identity changed");
+            write_archive(conn, &path(directory, &id), &key)?;
+            conn.execute("UPDATE conversations SET dirty=0 WHERE id=?1", [id])?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            failure = Some(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+pub(crate) fn recover_missing(conn: &Connection, directory: &Path) -> Result<()> {
+    let mut statement = conn.prepare(
+        "SELECT id FROM conversations c WHERE dirty=0 AND EXISTS (
+            SELECT 1 FROM activity a WHERE a.conversation_id=c.id AND a.state IN (0, 2)
+         )",
+    )?;
+    for id in statement.query_map([], |row| row.get::<_, String>(0))? {
+        let id = id?;
+        if !path(directory, &id).is_file() {
+            mark_dirty(conn, &id)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Device, Item, Store, storage, wire::noise_builder};
+
+    #[test]
+    fn saved_archive_contains_the_message_and_rejects_modified_ciphertext() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let cache_key = [0x31; 32];
+        let store = Store::open(profile.path(), "Sender", &cache_key)?;
+        let peer = Device {
+            id: Uuid::new_v4(),
+            name: "Peer".into(),
+            platform: "linux".into(),
+        };
+        let public_key: [u8; 32] = noise_builder()?
+            .generate_keypair()?
+            .public
+            .try_into()
+            .map_err(|_| anyhow!("Unexpected Noise key length"))?;
+        store.trust(&peer, &public_key, "127.0.0.1:47473".parse()?)?;
+        let row = store.queue(
+            peer.id,
+            &Item::text(Kind::Chat, "Encrypted archive message")?,
+        )?;
+        store.acknowledge(row)?;
+        store.flush_archives()?;
+
+        let archive = store
+            .conversation_archive(peer.id)?
+            .context("Missing archive")?;
+        let envelope: serde_json::Value = serde_json::from_slice(&fs::read(archive)?)?;
+        let mut data = STANDARD.decode(
+            envelope["ciphertext"]
+                .as_str()
+                .context("Missing ciphertext")?,
+        )?;
+        let conn = storage::open(profile.path(), &cache_key)?;
+        let key = ConversationKey::derive(&conn, peer.id, public_key)?;
+        let mut cipher = Aes256Siv::new_from_slice(key.secret.as_ref())
+            .map_err(|_| anyhow!("Invalid archive key"))?;
+        let headers = [ARCHIVE_FORMAT, key.id.as_bytes()];
+        let plaintext = cipher
+            .decrypt(headers, &data)
+            .map_err(|_| anyhow!("Archive authentication failed"))?;
+        let content: serde_json::Value = serde_json::from_slice(&plaintext)?;
+        assert_eq!(content[0]["text"], "Encrypted archive message");
+        assert_eq!(content[0]["sender"], store.device()?.id.to_string());
+
+        data[0] ^= 1;
+        assert!(cipher.decrypt(headers, &data).is_err());
+        Ok(())
+    }
+}
