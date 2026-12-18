@@ -17,6 +17,8 @@ pub use model::{
     MAX_TEXT_BYTES, Peer, REACTIONS, Settings, Stats, TransferState, decode_attachment, decode_png,
     now,
 };
-pub use online::{OnlineAction, OnlineReply, OnlineStatus};
+pub use online::{
+    NEW_PASSWORD_REQUIREMENTS, OnlineAction, OnlineReply, OnlineStatus, meets_password_requirements,
+};
 pub use storage::has_encrypted_cache;
 pub use store::Store;

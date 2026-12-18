@@ -538,3 +538,62 @@ fn seen_and_reactions_sync_after_a_receiver_restarts() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn message_removals_resume_after_both_lan_devices_restart() -> Result<()> {
+    let a = tempdir()?;
+    let b = tempdir()?;
+    let (sender, first) = start(a.path(), "Sender", 0)?;
+    let (receiver, second) = start(b.path(), "Receiver", 0)?;
+    let sender_id = sender.device()?.id;
+    let receiver_id = receiver.device()?.id;
+    let receiver_port = second.port();
+    confirm_pair(&first, &second)?;
+    eventually(|| Ok(sender.peers()?.len() == 1 && receiver.peers()?.len() == 1))?;
+
+    let attachment = sender.queue_items(
+        receiver_id,
+        &[
+            &Item::text(Kind::Chat, "Remove this on both devices")?,
+            &Item::file("attachment.bin", vec![1, 2, 3])?,
+        ],
+    )?;
+    first.wake_outbox();
+    eventually(|| {
+        let entries = sender.conversation(receiver_id, 10)?;
+        Ok(entries.len() == 2
+            && entries
+                .iter()
+                .all(|entry| entry.state == TransferState::Delivered))
+    })?;
+    let received = receiver.conversation(sender_id, 10)?;
+    assert!(receiver.unsend(received[0].row, true).is_err());
+    drop(second);
+    drop(receiver);
+
+    let local_only = sender.queue(
+        receiver_id,
+        &Item::text(Kind::Chat, "Keep this on the recipient")?,
+    )?;
+    sender.unsend(local_only, false)?;
+    sender.unsend(attachment, true)?;
+    assert!(sender.conversation(receiver_id, 10)?.is_empty());
+    assert!(sender.item(local_only).is_err());
+    first.wake_conversations();
+    drop(first);
+    drop(sender);
+
+    let (receiver, _second) = start(b.path(), "Receiver", receiver_port)?;
+    assert_eq!(receiver.conversation(sender_id, 10)?.len(), 2);
+    let (sender, _first) = start(a.path(), "Sender", 0)?;
+    eventually(|| {
+        let remaining = receiver.conversation(sender_id, 10)?;
+        Ok(remaining.len() == 1
+            && receiver.item(remaining[0].row)?.data() == b"Keep this on the recipient")
+    })?;
+    assert!(sender.conversation(receiver_id, 10)?.is_empty());
+    for entry in received {
+        assert!(receiver.item(entry.row).is_err());
+    }
+    Ok(())
+}

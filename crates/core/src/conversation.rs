@@ -25,6 +25,7 @@ use crate::{
 };
 
 pub(crate) mod backup;
+pub(crate) mod removal;
 
 const ARCHIVE_FORMAT: &[u8] = b"N4TSUCLIP conversation archive v1";
 const ARCHIVE_DIRECTORY: &str = "conversations";
@@ -189,13 +190,13 @@ pub(crate) fn messages(
     let mut statement = conn.prepare(
         "WITH page AS (
             SELECT coalesce(message_group, id) AS message_id, direction, message_group IS NOT NULL AS grouped
-            FROM activity WHERE conversation_id=?1 GROUP BY 1, 2, 3
+            FROM visible_activity WHERE conversation_id=?1 GROUP BY 1, 2, 3
             ORDER BY 1 DESC, 2 DESC, 3 DESC LIMIT ?2
          )
          SELECT a.row, a.id, a.direction, a.kind, CASE WHEN a.kind=3 THEN CAST(a.payload AS TEXT) END,
             a.preview, a.payload_size, a.state, a.last_error,
             coalesce(s.dispatched, 0), coalesce(s.seen, 0), s.my_reaction, s.peer_reaction, a.message_group
-         FROM page JOIN activity_payloads a ON a.conversation_id=?1
+         FROM page JOIN activity_payloads a ON a.conversation_id=?1 AND a.state!=3
             AND coalesce(a.message_group, a.id)=page.message_id AND a.direction=page.direction
             AND (a.message_group IS NOT NULL)=page.grouped
          LEFT JOIN conversation_status s ON s.message_row=a.row
@@ -246,20 +247,28 @@ pub(crate) fn summaries(conn: &Connection) -> Result<Vec<ConversationSummary>> {
     let mut statement = conn.prepare(
         "SELECT c.peer_id, a.id, a.direction, a.kind, a.preview, a.state,
             coalesce(s.dispatched, 0), coalesce(s.seen, 0),
-            EXISTS (SELECT 1 FROM activity other LEFT JOIN conversation_status status
+            EXISTS (SELECT 1 FROM visible_activity other LEFT JOIN conversation_status status
                 ON status.message_row=other.row WHERE other.conversation_id=c.id
-                AND other.direction=1 AND coalesce(status.seen, 0)=0)
+                AND other.direction=1 AND coalesce(status.seen, 0)=0),
+            reaction.peer_reaction, reaction.unread_reaction_at, target.direction
          FROM conversations c JOIN peers p ON p.id=c.peer_id AND p.public_key=c.public_key
-         JOIN activity a ON a.row=(SELECT row FROM activity WHERE conversation_id=c.id
+         JOIN activity a ON a.row=(SELECT row FROM visible_activity WHERE conversation_id=c.id
              ORDER BY id DESC, row DESC LIMIT 1)
-         LEFT JOIN conversation_status s ON s.message_row=a.row",
+         LEFT JOIN conversation_status s ON s.message_row=a.row
+         LEFT JOIN conversation_status reaction ON reaction.message_row=(
+             SELECT item.row FROM visible_activity item JOIN conversation_status status ON status.message_row=item.row
+             WHERE item.conversation_id=c.id AND status.unread_reaction_at IS NOT NULL
+             ORDER BY status.unread_reaction_at DESC, item.row DESC LIMIT 1
+         )
+         LEFT JOIN activity target ON target.row=reaction.message_row",
     )?;
     let mut rows = statement.query([])?;
     let mut summaries = Vec::new();
     while let Some(row) = rows.next()? {
         let outgoing = row.get::<_, u8>(2)? == 2;
         let preview: String = row.get(4)?;
-        summaries.push(ConversationSummary {
+        let reaction_at: Option<i64> = row.get(10)?;
+        let mut summary = ConversationSummary {
             peer: crate::store::parse(row, 0)?,
             at: message_time(crate::store::parse(row, 1)?)?,
             outgoing,
@@ -273,15 +282,29 @@ pub(crate) fn summaries(conn: &Connection) -> Result<Vec<ConversationSummary>> {
                 row.get(6)?,
                 outgoing && row.get::<_, bool>(7)?,
             ),
-            unread: row.get(8)?,
-        });
+            unread: row.get::<_, bool>(8)? || reaction_at.is_some(),
+            unread_reaction: reaction_at.is_some(),
+        };
+        if let Some(at) = reaction_at.filter(|at| *at >= summary.at)
+            && let Some(symbol) = row.get::<_, Option<String>>(9)?
+        {
+            summary.at = at;
+            summary.outgoing = false;
+            summary.preview = if row.get::<_, u8>(11)? == 2 {
+                format!("Reacted {symbol} to your message")
+            } else {
+                format!("Reacted {symbol}")
+            };
+        }
+        summaries.push(summary);
     }
     Ok(summaries)
 }
 
 pub(crate) fn mark_dispatched(conn: &Connection, row: i64) -> Result<bool> {
     Ok(conn.execute(
-        "INSERT INTO conversation_status (message_row, dispatched) VALUES (?1, 1)
+        "INSERT INTO conversation_status (message_row, dispatched)
+         SELECT row, 1 FROM activity WHERE row=?1 AND state=1
          ON CONFLICT(message_row) DO UPDATE SET dispatched=1 WHERE dispatched=0",
         [row],
     )? != 0)
@@ -395,11 +418,14 @@ pub(crate) fn receive_updates(conn: &Connection, peer: &Peer, updates: &[Update]
         return Ok(false);
     };
     let mut statement = conn.prepare(
-        "INSERT INTO conversation_status (message_row, seen, peer_reaction, peer_revision)
-         SELECT a.row, ?4, ?5, ?6 FROM activity a JOIN conversations c ON c.id=a.conversation_id
+        "INSERT INTO conversation_status (message_row, seen, peer_reaction, peer_revision, unread_reaction_at)
+         SELECT a.row, ?4, ?5, ?6, CASE WHEN ?5 IS NOT NULL THEN ?7 END
+         FROM activity a JOIN conversations c ON c.id=a.conversation_id
          JOIN peers p ON p.id=c.peer_id AND p.public_key=c.public_key
-         WHERE a.conversation_id=?1 AND a.id=?2 AND a.direction=?3
+         WHERE a.conversation_id=?1 AND a.id=?2 AND a.direction=?3 AND a.state!=3
          ON CONFLICT(message_row) DO UPDATE SET seen=max(seen, excluded.seen),
+             unread_reaction_at=CASE WHEN peer_reaction IS NOT excluded.peer_reaction
+                 THEN excluded.unread_reaction_at ELSE unread_reaction_at END,
              peer_reaction=excluded.peer_reaction, peer_revision=excluded.peer_revision
          WHERE peer_revision<excluded.peer_revision",
     )?;
@@ -427,6 +453,7 @@ pub(crate) fn receive_updates(conn: &Connection, peer: &Peer, updates: &[Update]
                 .as_ref()
                 .or(update.unicode_reaction.as_ref()),
             update.revision,
+            crate::now(),
         ])? != 0;
     }
     Ok(changed)

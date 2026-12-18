@@ -1,6 +1,6 @@
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    path::Path,
+    path::{Path, PathBuf},
     sync::mpsc,
     thread,
 };
@@ -41,6 +41,52 @@ pub enum DesktopEvent {
 pub fn signal(sender: &mpsc::Sender<DesktopEvent>, ctx: &egui::Context, event: DesktopEvent) {
     if sender.send(event).is_ok() {
         ctx.request_repaint();
+    }
+}
+
+pub fn start_file_picker(
+    ctx: &egui::Context,
+    dialog: rfd::FileDialog,
+    select: impl FnOnce(rfd::FileDialog) -> Option<PathBuf> + Send + 'static,
+    finished: impl FnOnce(Option<PathBuf>) + Send + 'static,
+) -> std::io::Result<mpsc::Receiver<()>> {
+    let (picker, closed) = mpsc::channel();
+    let repaint = ctx.clone();
+    thread::Builder::new()
+        .name("n4tsuclip-file-picker".into())
+        .spawn(move || {
+            let path = select(dialog);
+            drop(picker);
+            repaint.request_repaint();
+            finished(path);
+        })?;
+    Ok(closed)
+}
+
+#[cfg(test)]
+mod file_picker_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn file_picker_releases_the_window_on_selection_or_cancellation() {
+        let ctx = egui::Context::default();
+        let timeout = Duration::from_secs(2);
+        for selection in [Some(PathBuf::from("attachment.png")), None] {
+            let (select, wait_for_selection) = mpsc::channel();
+            let (finish, finished) = mpsc::channel();
+            let closed = start_file_picker(
+                &ctx,
+                rfd::FileDialog::new(),
+                move |_| wait_for_selection.recv_timeout(timeout).unwrap(),
+                move |path| finish.send(path).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(closed.try_recv(), Err(mpsc::TryRecvError::Empty));
+            select.send(selection.clone()).unwrap();
+            assert_eq!(finished.recv_timeout(timeout).unwrap(), selection);
+            assert_eq!(closed.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        }
     }
 }
 

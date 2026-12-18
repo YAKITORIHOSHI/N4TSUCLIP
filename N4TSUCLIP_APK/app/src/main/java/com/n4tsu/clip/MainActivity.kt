@@ -105,6 +105,7 @@ class MainActivity : ComponentActivity() {
         var error by remember { mutableStateOf<String?>(null) }
         var restart by remember { mutableIntStateOf(0) }
         var busy by remember { mutableStateOf(false) }
+        var pendingOnlineAction by remember { mutableStateOf<String?>(null) }
         var draft by remember { mutableStateOf<DraftFile?>(null) }
         var revision by remember { mutableIntStateOf(0) }
         var lastClip by remember { mutableStateOf<Long?>(null) }
@@ -129,13 +130,15 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        fun runAction(work: suspend () -> Unit) {
+        fun runAction(onlineAction: String? = null, work: suspend () -> Unit) {
             if (busy) return
             busy = true
+            pendingOnlineAction = onlineAction
             scope.launch {
                 try {
                     handle(work)
                 } finally {
+                    pendingOnlineAction = null
                     busy = false
                 }
             }
@@ -291,6 +294,7 @@ class MainActivity : ComponentActivity() {
                             seen = { rows -> handle { call("seen", "rows" to rows) } },
                             react = { row, emoji -> runAction { call("react", "row" to row, "emoji" to emoji) } },
                             cancel = { row -> runAction { call("cancel", "row" to row) } },
+                            unsend = { row, forAll -> runAction { call("unsend", "row" to row, "for_all" to forAll) } },
                             retry = { runAction { call("retry") } },
                         )
                     }
@@ -309,9 +313,18 @@ class MainActivity : ComponentActivity() {
                         forget = { id -> runAction { call("forget", "peer" to id) } },
                         copyAddress = { address -> files.copyAddress(address); notice("Address copied") },
                         openChat = ::openChat,
+                        loadReceivedMediaSources = { loaded -> runAction {
+                            val sources = call("received_media_sources").entries("sources")
+                            if (sources.isEmpty()) notice("No received files or images are saved on this device.")
+                            else loaded(sources)
+                        } },
+                        deleteReceivedMedia = { id -> runAction {
+                            call("delete_received_media", "peer" to id)
+                            notice("Received files and images deleted")
+                        } },
                         online = {
-                            OnlinePane(snapshot.optJSONObject("account"), busy) { command, done ->
-                                runAction {
+                            OnlinePane(snapshot.optJSONObject("account"), busy, pendingOnlineAction) { command, done ->
+                                runAction(command.getString("action")) {
                                     val result = try {
                                         val reply = call("online", "command" to command)
                                         when (reply.optString("result")) {
@@ -322,6 +335,7 @@ class MainActivity : ComponentActivity() {
                                             "notice" -> notice(reply.getString("value"))
                                             "confirm_email" -> notice("Check your email for the confirmation code.")
                                             "reset_email_sent" -> notice("A reset code was requested for that email.")
+                                            "password_change_code_sent" -> notice("Check your email for the password change code.")
                                         }
                                         Result.success(reply)
                                     } catch (cancelled: CancellationException) {

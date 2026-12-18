@@ -74,6 +74,10 @@ enum Request {
     Forget {
         peer: Uuid,
     },
+    ReceivedMediaSources,
+    DeleteReceivedMedia {
+        peer: Uuid,
+    },
     Send {
         peer: Uuid,
         text: String,
@@ -105,6 +109,10 @@ enum Request {
     Cancel {
         row: i64,
     },
+    Unsend {
+        row: i64,
+        for_all: bool,
+    },
     Retry,
 }
 
@@ -134,6 +142,16 @@ impl Session {
                 self.lan.wake_outbox();
             }
             Request::Forget { peer } => self.store.forget(peer)?,
+            Request::ReceivedMediaSources => {
+                let sources = self
+                    .store
+                    .received_media_sources()?
+                    .into_iter()
+                    .map(|(id, name)| json!({"id": id, "name": name}))
+                    .collect::<Vec<_>>();
+                return Ok(json!({"sources": sources}));
+            }
+            Request::DeleteReceivedMedia { peer } => self.store.delete_received_media(peer)?,
             Request::Send {
                 peer,
                 text,
@@ -195,7 +213,17 @@ impl Session {
                 self.store.react(row, &emoji)?;
                 self.lan.wake_conversations();
             }
-            Request::Cancel { row } => self.store.cancel(row)?,
+            Request::Cancel { row } => {
+                self.store.cancel(row)?;
+                self.lan.wake_outbox();
+            }
+            Request::Unsend { row, for_all } => {
+                self.store.unsend(row, for_all)?;
+                self.lan.wake_outbox();
+                if for_all {
+                    self.lan.wake_conversations();
+                }
+            }
             Request::Retry => {
                 self.store.retry_queued()?;
                 self.lan.wake_outbox();
@@ -235,6 +263,9 @@ impl Session {
             .filter(|interface| interface.address.is_ipv4() || addresses.ipv6)
             .map(|interface| SocketAddr::new(interface.address, self.lan.port()).to_string())
             .collect::<Vec<_>>();
+        if focused && let Some(peer) = peer {
+            self.store.mark_reactions_seen(peer)?;
+        }
         let summaries = self.store.conversation_summaries()?;
         let devices = peers.iter().map(|saved| {
             let id = saved.device.id;
@@ -245,6 +276,7 @@ impl Session {
                 "cloud_route": saved.is_online_peer(),
                 "send": saved.send_copies, "apply": saved.apply_copies,
                 "preview": summary.map(|entry| entry.preview.as_str()),
+                "unread": summary.is_some_and(|entry| entry.unread),
                 "status": summary.filter(|entry| entry.outgoing).map(|entry| format!("{:?}", entry.state)),
             })
         }).collect::<Vec<_>>();

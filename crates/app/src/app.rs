@@ -2,6 +2,7 @@ use std::{
     fs::File,
     io::Read,
     net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -115,6 +116,8 @@ impl HistorySource {
 
 enum Dialog {
     Pair,
+    OnlineAccount,
+    Quit,
     Preview {
         entry: HistoryEntry,
         body: Preview,
@@ -132,6 +135,10 @@ enum Dialog {
     FontLicense,
     Remove(Peer),
     Clear,
+    DeleteReceivedMedia {
+        sources: Vec<(Uuid, String)>,
+        selected: Option<Uuid>,
+    },
 }
 
 enum Preview {
@@ -197,6 +204,8 @@ pub struct App {
     check_page: usize,
     name: String,
     dialog: Option<Dialog>,
+    file_dialog: rfd::FileDialog,
+    file_picker: Option<mpsc::Receiver<()>>,
     toast: Option<(String, bool, Instant)>,
     window_state: WindowState,
     view: View,
@@ -276,6 +285,8 @@ impl App {
             check_page: 0,
             name: view.device.name.clone(),
             dialog: None,
+            file_dialog: rfd::FileDialog::new(),
+            file_picker: None,
             toast: None,
             window_state: if options.background {
                 WindowState::StartingInBackground
@@ -333,6 +344,15 @@ impl App {
         self.report(self.clipboard.send(job), "");
     }
 
+    fn cancel_transfer(&mut self, row: i64) {
+        let result = self.store.cancel(row);
+        if result.is_ok() {
+            self.conversations.dirty = true;
+            self.lan.wake_outbox();
+        }
+        self.report(result, "Transfer cancelled");
+    }
+
     fn update_settings(&mut self, settings: Settings) {
         let result = self.store.set_settings(settings);
         if result.is_ok() {
@@ -378,18 +398,19 @@ impl App {
                     self.refresh_at = Instant::now();
                     self.lan.wake_outbox();
                 }
-                DesktopEvent::Open => {
+                DesktopEvent::Open | DesktopEvent::Quit | DesktopEvent::ToggleSync
+                    if self.file_picker.is_some() => {}
+                DesktopEvent::Open | DesktopEvent::Quit => {
                     self.window_state = WindowState::Open;
                     self.refresh_at = Instant::now();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if matches!(event, DesktopEvent::Quit) {
+                        self.dialog = Some(Dialog::Quit);
+                    }
                 }
                 DesktopEvent::ToggleSync => self.toggle_sync(),
-                DesktopEvent::Quit => {
-                    self.quit(ctx);
-                    return;
-                }
                 DesktopEvent::Lan(event) => self.handle_lan_event(event),
                 DesktopEvent::Online(result) => self.finish_online(result),
                 DesktopEvent::DraftImage { peer, image } => {
@@ -527,9 +548,24 @@ impl App {
             pos2(rail.center().x, rail.bottom() - 32.0),
             vec2(40.0, 40.0),
         );
+        let account_rect =
+            Rect::from_center_size(quit_rect.center() - vec2(0.0, 46.0), quit_rect.size());
+        let mut account = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(account_rect)
+                .id_salt("online-account"),
+        );
+        let label = if self.lan.online_status().account.is_some() {
+            "Manage your Online account"
+        } else {
+            "Account Login"
+        };
+        if theme::icon_button(&mut account, Icon::Person, label, 40.0, false).clicked() {
+            self.dialog = Some(Dialog::OnlineAccount);
+        }
         let mut quit = ui.new_child(egui::UiBuilder::new().max_rect(quit_rect).id_salt("quit"));
         if theme::icon_button(&mut quit, Icon::Power, "Quit app", 40.0, false).clicked() {
-            self.quit(ui.ctx());
+            self.dialog = Some(Dialog::Quit);
         }
     }
 
@@ -579,29 +615,12 @@ impl App {
     }
 
     fn overview(&mut self, ui: &mut Ui) {
-        let side_width = (ui.available_width() * 0.27).clamp(225.0, 279.0);
-        let left_width = ui.available_width() - side_width - 18.0;
-        // These two columns share state; render each in sequence with a fixed extent.
-        let region = ui.available_rect_before_wrap();
-        let main_rect = Rect::from_min_max(
-            region.min,
-            pos2(region.left() + left_width, region.bottom()),
-        );
-        let side_rect =
-            Rect::from_min_max(pos2(main_rect.right() + 18.0, region.top()), region.max);
-        let mut main = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(main_rect)
-                .id_salt("overview_main"),
-        );
-        let mut side = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(side_rect)
-                .id_salt("overview_side"),
-        );
+        let mut side = dashboard::overview_columns(ui, |ui| self.overview_activity(ui));
+        self.network_panel(&mut side);
+    }
 
-        if let Some(metric) = dashboard::metrics(&mut main, self.view.stats, self.view.peers.len())
-        {
+    fn overview_activity(&mut self, ui: &mut Ui) {
+        if let Some(metric) = dashboard::metrics(ui, self.view.stats, self.view.peers.len()) {
             match metric {
                 Metric::Clips => self.filtered(Filter::Clips),
                 Metric::Sent => self.filtered(Filter::Delivered),
@@ -609,10 +628,10 @@ impl App {
                 Metric::Queued => self.filtered(Filter::Queued),
             }
         }
-        main.add_space(9.0);
-        dashboard::activity(&mut main, &self.view.entries, &mut self.window);
-        main.add_space(8.0);
-        main.horizontal(|ui| {
+        ui.add_space(9.0);
+        dashboard::activity(ui, &self.view.entries, &mut self.window);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
             theme::title(ui, "Recent activity");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::action(ui, "View history  →", false).clicked() {
@@ -622,7 +641,7 @@ impl App {
         });
         let recent: Vec<_> = self.view.entries.iter().take(3).cloned().collect();
         if recent.is_empty() {
-            theme::card(CARD, 12).show(&mut main, |ui| {
+            theme::card(CARD, 12).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     item_icon(ui, Icon::History, LAVENDER);
@@ -638,23 +657,17 @@ impl App {
             });
         } else {
             for entry in recent {
-                self.history_row(&mut main, &entry, true);
+                self.history_row(ui, &entry, true);
             }
         }
-        main.add_space(8.0);
-        main.add_enabled_ui(!self.conversations.backing_up, |ui| self.composer(ui));
-        self.network_panel(&mut side);
-        ui.advance_cursor_after_rect(Rect::from_min_max(
-            region.min,
-            pos2(
-                region.right(),
-                main.min_rect().bottom().max(side.min_rect().bottom()),
-            ),
-        ));
+        ui.add_space(8.0);
+        ui.add_enabled_ui(!self.conversations.backing_up, |ui| self.composer(ui));
     }
 
     fn network_panel(&mut self, ui: &mut Ui) {
-        theme::card(Color32::from_rgb(36, 42, 81), 13).show(ui, |ui| {
+        let compact = ui.available_height() < 580.0;
+        let padding = if compact { 10 } else { 13 };
+        theme::card(Color32::from_rgb(36, 42, 81), padding).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 theme::title(ui, "Local network");
@@ -676,7 +689,10 @@ impl App {
                         .is_some_and(|presence| presence.reachable)
                 })
                 .count();
-            dashboard::network_map(ui, &self.view.lan, reachable);
+            if !compact {
+                dashboard::network_map(ui, &self.view.lan, reachable);
+            }
+            dashboard::network_reachability(ui, reachable);
             ui.add_space(2.0);
             let endpoint = self.endpoint();
             if network_row(
@@ -705,7 +721,9 @@ impl App {
             theme::card(CARD, 9).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    let text_width = ui.available_width() - 37.0 - ui.spacing().item_spacing.x;
                     ui.vertical(|ui| {
+                        ui.set_max_width(text_width);
                         ui.label(theme::strong("Clipboard sync", 13.0, INK));
                         ui.label(theme::text(
                             if self.view.settings.sync && self.view.settings.share_all {
@@ -736,7 +754,7 @@ impl App {
         });
         ui.add_space(6.0);
         if !self.view.peers.is_empty() {
-            theme::card(PANEL, 12).show(ui, |ui| {
+            theme::card(PANEL, padding).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     theme::title(ui, "Paired devices");
@@ -748,7 +766,11 @@ impl App {
                         }
                     });
                 });
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 for peer in self.view.peers.iter().take(3) {
+                    if ui.available_height() < 24.0 {
+                        break;
+                    }
                     let online = self
                         .lan
                         .presence(peer.device.id)
@@ -805,8 +827,9 @@ impl App {
                 let send = ui
                     .add_enabled_ui(ready, |ui| theme::action(ui, "Send  →", true))
                     .inner;
-                let enter =
-                    input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let enter = ui.is_enabled()
+                    && input.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 if (send.clicked() || (enter && ready))
                     && let Some(peer) = self.recipient
                 {
@@ -867,17 +890,13 @@ impl App {
         });
     }
 
-    fn choose_png(&self, ctx: &egui::Context, peer: Uuid) {
-        let ctx = ctx.clone();
+    fn choose_png(&mut self, ctx: &egui::Context, peer: Uuid) {
+        let dialog = self.file_dialog.clone().add_filter("PNG image", &["png"]);
+        let events = self.ui_events.clone();
+        let repaint = ctx.clone();
         let store = Arc::clone(&self.store);
-        let sender = self.ui_events.clone();
-        thread::spawn(move || {
-            let Some(path) = rfd::FileDialog::new()
-                .add_filter("PNG image", &["png"])
-                .pick_file()
-            else {
-                return;
-            };
+        self.select_path(ctx, dialog, rfd::FileDialog::pick_file, move |path| {
+            let Some(path) = path else { return };
             let result = (|| {
                 let mut data = Vec::new();
                 File::open(path)?
@@ -888,14 +907,42 @@ impl App {
                 Ok::<_, anyhow::Error>(())
             })();
             desktop::signal(
-                &sender,
-                &ctx,
+                &events,
+                &repaint,
                 match result {
                     Ok(()) => DesktopEvent::Feedback("Image queued".into(), false),
                     Err(error) => DesktopEvent::Feedback(error.to_string(), true),
                 },
             );
         });
+    }
+
+    fn select_path(
+        &mut self,
+        ctx: &egui::Context,
+        dialog: rfd::FileDialog,
+        select: fn(rfd::FileDialog) -> Option<PathBuf>,
+        finished: impl FnOnce(Option<PathBuf>) + Send + 'static,
+    ) -> bool {
+        if self.file_picker.is_some() {
+            return false;
+        }
+        match desktop::start_file_picker(ctx, dialog, select, finished) {
+            Ok(closed) => {
+                self.file_picker = Some(closed);
+                egui::Popup::close_all(ctx);
+                ctx.memory_mut(|memory| {
+                    if let Some(id) = memory.focused() {
+                        memory.surrender_focus(id);
+                    }
+                });
+                true
+            }
+            Err(error) => {
+                self.toast(error.to_string(), true);
+                false
+            }
+        }
     }
 
     fn history_page(&mut self, ui: &mut Ui) {
@@ -1000,10 +1047,9 @@ impl App {
             })
             .cloned()
             .collect();
-        let mut history = egui::ScrollArea::vertical()
+        let mut history = theme::vertical_scroll()
             .id_salt("clipboard-results")
-            .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+            .auto_shrink([false, false]);
         if reset_scroll {
             history = history.vertical_scroll_offset(0.0);
         }
@@ -1070,7 +1116,7 @@ impl App {
                                 )
                                 .clicked()
                                 {
-                                    self.report(self.store.cancel(entry.row), "Transfer cancelled");
+                                    self.cancel_transfer(entry.row);
                                 }
                             } else {
                                 ui.allocate_space(vec2(28.0, 28.0));
@@ -1524,8 +1570,7 @@ impl App {
                 )
                 .clicked()
                 {
-                    self.online.selected = true;
-                    self.dialog = Some(Dialog::Pair);
+                    self.dialog = Some(Dialog::OnlineAccount);
                 }
             });
         });
@@ -1610,6 +1655,21 @@ impl App {
             if theme::action(ui, "Clear saved history", false).clicked() {
                 self.dialog = Some(Dialog::Clear);
             }
+            if theme::action(ui, "Delete received files and images", false).clicked() {
+                match self.store.received_media_sources() {
+                    Ok(sources) if sources.is_empty() => {
+                        self.toast(
+                            "No received files or images are saved on this device.",
+                            false,
+                        );
+                    }
+                    Ok(sources) => {
+                        let selected = (sources.len() == 1).then(|| sources[0].0);
+                        self.dialog = Some(Dialog::DeleteReceivedMedia { sources, selected });
+                    }
+                    Err(error) => self.toast(error.to_string(), true),
+                }
+            }
         });
         if theme::action(ui, "Font and emoji licenses", false).clicked() {
             self.dialog = Some(Dialog::FontLicense);
@@ -1645,7 +1705,7 @@ impl App {
         });
         ui.separator();
         if self.online.selected {
-            self.online_panel(ui);
+            self.online_panel(ui, true);
             return close;
         }
         let requests = self.lan.pair_requests();
@@ -1764,13 +1824,13 @@ impl App {
                 }
             });
         });
-        egui::ScrollArea::vertical()
+        theme::vertical_scroll()
             .id_salt("pair-nearby")
             .max_height(145.0)
             .show(ui, |ui| self.nearby_list(ui));
         ui.add_space(4.0);
         theme::title(ui, "This device’s addresses");
-        egui::ScrollArea::vertical()
+        theme::vertical_scroll()
             .id_salt("pair-addresses")
             .max_height(140.0)
             .show(ui, |ui| self.adapter_addresses(ui));
@@ -1783,18 +1843,57 @@ impl App {
         };
         let id = match &dialog {
             Dialog::Pair => "pair",
+            Dialog::OnlineAccount => "online-account",
+            Dialog::Quit => "quit",
             Dialog::Preview { .. } => "preview",
             Dialog::AttachmentImage { .. } => "attachment-image",
             Dialog::AttachmentText { .. } => "attachment-text",
             Dialog::FontLicense => "font-license",
             Dialog::Remove(_) => "remove",
             Dialog::Clear => "clear",
+            Dialog::DeleteReceivedMedia { .. } => "delete-received-media",
         };
+        let file_picker_open = self.file_picker.is_some();
         let response = egui::Modal::new(egui::Id::new(id)).frame(theme::card(PANEL, 19)).show(ctx, |ui| {
-            let width: f32 = if matches!(id, "preview" | "attachment-image" | "attachment-text" | "font-license") { 550.0 } else { 455.0 };
+            if file_picker_open {
+                ui.disable();
+            }
+            let width: f32 = match id {
+                "preview" | "attachment-image" | "attachment-text" | "font-license" => 550.0,
+                "online-account" => online::ACCOUNT_DIALOG_WIDTH,
+                _ => 455.0,
+            };
             ui.set_width(width.min(ctx.content_rect().width() - 52.0));
             match &mut dialog {
                 Dialog::Pair => self.pair_dialog(ui),
+                Dialog::OnlineAccount => {
+                    let status = self.lan.online_status();
+                    let title = if status.configured && status.account.is_none() {
+                        self.online.form_title()
+                    } else {
+                        "Online account"
+                    };
+                    online::account_dialog(ui, title, |ui| self.online_panel(ui, false))
+                }
+                Dialog::Quit => {
+                    let close = dialog_heading(ui, "Exit N4TSUCLIP?");
+                    ui.label(theme::text("Quitting stops clipboard sync and message delivery on this device.", 13.0, MUTED));
+                    let can_hide = self.tray.is_some();
+                    ui.horizontal_wrapped(|ui| {
+                        if close || theme::action(ui, "Cancel", false).clicked() {
+                            return true;
+                        }
+                        if can_hide && theme::action(ui, "Minimize to tray", true).clicked() {
+                            self.hide_to_tray(ctx);
+                            return true;
+                        }
+                        if theme::action(ui, "Quit app", !can_hide).clicked() {
+                            self.quit(ctx);
+                            return true;
+                        }
+                        false
+                    }).inner
+                }
                 Dialog::Preview { entry, body } => {
                     let close = dialog_heading(ui, entry.kind.label());
                     ui.label(theme::text(format!("{} · {} · {}", activity_label(entry), format_bytes(entry.size), elapsed(entry.at)), 12.5, MUTED));
@@ -1802,7 +1901,7 @@ impl App {
                         ui.label(theme::text(error, 12.5, AMBER));
                     }
                     ui.add_space(3.0);
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| match body {
+                    theme::vertical_scroll().max_height(360.0).show(ui, |ui| match body {
                         Preview::Text(text) => { ui.label(egui::RichText::new(text.as_str()).monospace().size(13.0)); }
                         Preview::Image(texture) => draw_image_preview(ui, texture),
                     });
@@ -1832,7 +1931,7 @@ impl App {
                     let close = dialog_heading(ui, "File preview");
                     ui.add(egui::Label::new(theme::text(name.as_str(), 12.5, MUTED)).truncate());
                     ui.separator();
-                    egui::ScrollArea::vertical()
+                    theme::vertical_scroll()
                         .id_salt(("file-preview", *row))
                         .max_height((ctx.content_rect().height() - 194.0).clamp(120.0, 460.0))
                         .show(ui, |ui| match text {
@@ -1853,7 +1952,7 @@ impl App {
                 }
                 Dialog::FontLicense => {
                     let close = dialog_heading(ui, "Font and emoji licenses");
-                    egui::ScrollArea::vertical().max_height(365.0).show(ui, |ui| {
+                    theme::vertical_scroll().max_height(365.0).show(ui, |ui| {
                         for (name, license) in [
                             ("Montserrat", include_str!("../../../src/fonts/Montserrat/OFL.txt")),
                             ("Noto Emoji · © Google LLC", include_str!("../assets/NOTO-EMOJI-LICENSE.txt")),
@@ -1890,10 +1989,40 @@ impl App {
                         }
                     }).inner
                 }
+                Dialog::DeleteReceivedMedia { sources, selected } => {
+                    let close = dialog_heading(ui, "Delete received files and images?");
+                    ui.label(theme::text("Permanently delete N4TSUCLIP’s local copies of attachments and clipboard images sent by the selected device.", 13.0, MUTED));
+                    let label = sources.iter().find(|(id, _)| Some(*id) == *selected)
+                        .map_or("Choose a sending device", |(_, name)| name.as_str());
+                    egui::ComboBox::from_id_salt("received-media-source")
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            for (id, name) in sources {
+                                if ui.add(theme::button(name.as_str()).selected(*selected == Some(*id))).clicked() {
+                                    *selected = Some(*id);
+                                }
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(selected.is_some(), theme::action_button("Delete files and images", true)).clicked()
+                            && let Some(peer) = *selected
+                        {
+                            self.conversations.dirty = true;
+                            self.refresh_at = Instant::now();
+                            self.report(self.store.delete_received_media(peer), "Received files and images deleted");
+                            true
+                        } else {
+                            close || theme::action(ui, "Cancel", false).clicked()
+                        }
+                    }).inner
+                }
             }
         });
-        if !response.inner && !response.should_close() && self.dialog.is_none() {
+        if file_picker_open || !response.inner && !response.should_close() && self.dialog.is_none()
+        {
             self.dialog = Some(dialog);
+        } else if id == "online-account" {
+            self.online.close_account();
         }
     }
 
@@ -1975,6 +2104,10 @@ impl App {
                 self.header(&mut content_ui);
                 content_ui.add_space(11.0);
                 let space = content_ui.available_size();
+                if self.page == Page::Overview {
+                    self.overview(&mut content_ui);
+                    return;
+                }
                 if self.page == Page::Conversations {
                     self.conversations_page(&mut content_ui, space.y);
                     return;
@@ -1983,15 +2116,14 @@ impl App {
                     self.history_page(&mut content_ui);
                     return;
                 }
-                egui::ScrollArea::vertical()
+                theme::vertical_scroll()
                     .id_salt(self.page.label())
                     .max_height(space.y)
                     .auto_shrink([false, false])
                     .show(&mut content_ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         match self.page {
-                            Page::Overview => self.overview(ui),
-                            Page::Conversations | Page::History => {}
+                            Page::Overview | Page::Conversations | Page::History => {}
                             Page::Devices => self.devices_page(ui),
                             Page::Diagnostics => self.diagnostics(ui),
                             Page::Settings => self.settings_page(ui),
@@ -2007,10 +2139,14 @@ impl eframe::App for App {
         if self.window_state == WindowState::Quitting {
             return;
         }
-        self.process_events(ctx);
-        if self.window_state == WindowState::Quitting {
-            return;
+        let was_picking = self.file_picker.is_some();
+        if let Some(closed) = &self.file_picker {
+            ctx.input_mut(|input| input.events.clear());
+            if matches!(closed.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+                self.file_picker = None;
+            }
         }
+        self.process_events(ctx);
         if self.window_state == WindowState::StartingInBackground {
             if self.tray.is_some() {
                 self.hide_to_tray(ctx);
@@ -2020,7 +2156,9 @@ impl eframe::App for App {
             }
         }
         if ctx.input(|input| input.viewport().close_requested()) {
-            if self.tray.is_some() && self.view.settings.close_to_tray {
+            if was_picking {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if self.tray.is_some() && self.view.settings.close_to_tray {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide_to_tray(ctx);
             } else {
@@ -2029,9 +2167,13 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         if self.window_state != WindowState::Open {
             return;
+        }
+        self.file_dialog = rfd::FileDialog::new().set_parent(frame);
+        if self.file_picker.is_some() {
+            ui.disable();
         }
         theme::title_bar(ui);
         self.refresh();

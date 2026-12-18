@@ -5,7 +5,7 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::Type};
 use uuid::Uuid;
 
@@ -98,6 +98,16 @@ CREATE TABLE IF NOT EXISTS receipts (
     digest BLOB NOT NULL,
     PRIMARY KEY (peer_id, id)
 );
+CREATE TABLE IF NOT EXISTS deleted_media_receipts (
+    peer_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    kind INTEGER NOT NULL,
+    digest BLOB NOT NULL,
+    size INTEGER NOT NULL,
+    file_name TEXT,
+    PRIMARY KEY (peer_id, id, conversation_id)
+);
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     peer_id TEXT NOT NULL,
@@ -113,8 +123,25 @@ CREATE TABLE IF NOT EXISTS conversation_status (
     peer_reaction TEXT,
     revision INTEGER NOT NULL DEFAULT 0,
     acknowledged_revision INTEGER NOT NULL DEFAULT 0,
-    peer_revision INTEGER NOT NULL DEFAULT 0
+    peer_revision INTEGER NOT NULL DEFAULT 0,
+    unread_reaction_at INTEGER
 );
+CREATE TRIGGER IF NOT EXISTS delete_conversation_status AFTER DELETE ON activity
+BEGIN
+    DELETE FROM conversation_status WHERE message_row=OLD.row;
+END;
+CREATE TABLE IF NOT EXISTS conversation_removals (
+    conversation_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    grouped INTEGER NOT NULL,
+    direction INTEGER NOT NULL,
+    pending INTEGER NOT NULL DEFAULT 0,
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (conversation_id, message_id, grouped, direction)
+);
+CREATE INDEX IF NOT EXISTS conversation_pending_removals
+    ON conversation_removals (conversation_id, retry_at, message_id)
+    WHERE direction=2 AND pending=1;
 CREATE TABLE IF NOT EXISTS connection_checks (
     target TEXT NOT NULL,
     message TEXT NOT NULL,
@@ -168,6 +195,17 @@ impl Store {
         if !has_message_group {
             connection.execute_batch("ALTER TABLE activity ADD COLUMN message_group TEXT;")?;
         }
+        let has_unread_reactions: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversation_status')
+             WHERE name='unread_reaction_at')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_unread_reactions {
+            connection.execute_batch(
+                "ALTER TABLE conversation_status ADD COLUMN unread_reaction_at INTEGER;",
+            )?;
+        }
         let has_endpoint: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peers') WHERE name='endpoint')",
             [],
@@ -204,7 +242,13 @@ impl Store {
              WHERE conversation_id != '';
              CREATE INDEX IF NOT EXISTS activity_message_group ON activity (
                 conversation_id, coalesce(message_group, id), direction
-             );",
+             );
+             CREATE VIEW IF NOT EXISTS visible_activity AS
+                SELECT a.* FROM activity a WHERE a.state!=3 AND NOT EXISTS (
+                    SELECT 1 FROM conversation_removals r WHERE r.conversation_id=a.conversation_id
+                    AND r.message_id=coalesce(a.message_group, a.id)
+                    AND r.grouped=(a.message_group IS NOT NULL) AND r.direction=a.direction
+                );",
         )?;
         conversation::recover_missing(&connection, directory)?;
         let store = Self {
@@ -631,6 +675,15 @@ impl Store {
     pub(crate) fn acknowledge(&self, row: i64) -> Result<()> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
+        if tx.execute(
+            "DELETE FROM activity WHERE row=?1 AND state=1
+             AND NOT EXISTS (SELECT 1 FROM visible_activity WHERE row=?1)",
+            [row],
+        )? != 0
+        {
+            tx.commit()?;
+            return Ok(());
+        }
         let conversation: Option<String> = tx.query_row(
             "UPDATE activity SET state=2, last_error=NULL, at=?2
              WHERE row=?1 AND (state=1 OR (state=3 AND conversation_id!='')) RETURNING conversation_id",
@@ -656,9 +709,9 @@ impl Store {
     }
 
     pub fn retry_queued(&self) -> Result<()> {
-        self.db()?.execute(
-            "UPDATE activity SET retry_at=0, attempts=0 WHERE state=1",
-            [],
+        self.db()?.execute_batch(
+            "UPDATE activity SET retry_at=0, attempts=0 WHERE state=1;
+             UPDATE conversation_removals SET retry_at=0 WHERE direction=2 AND pending=1;",
         )?;
         Ok(())
     }
@@ -677,7 +730,7 @@ impl Store {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         tx.execute(
-            "UPDATE activity SET state=3, last_error=NULL WHERE state=1
+            "DELETE FROM activity WHERE state=1
              AND (row=?1 OR (conversation_id, direction, message_group) =
                 (SELECT conversation_id, direction, message_group FROM activity WHERE row=?1))
              AND NOT EXISTS (
@@ -687,6 +740,14 @@ impl Store {
             [row],
         )?;
         trim_history(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn unsend(&self, row: i64, for_all: bool) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        conversation::removal::unsend(&tx, row, for_all)?;
         tx.commit()?;
         Ok(())
     }
@@ -742,7 +803,7 @@ impl Store {
         let db = self.db()?;
         let mut query = db.prepare(
             "SELECT row, direction, kind, preview, peer_name, at, payload_size, state, last_error, peer_id
-             FROM activity_payloads WHERE conversation_id='' ORDER BY at DESC, row DESC LIMIT ?1",
+             FROM activity_payloads WHERE conversation_id='' AND state!=3 ORDER BY at DESC, row DESC LIMIT ?1",
         )?;
         Ok(query
             .query_map([limit.min(RETAIN_ROWS + OUTBOX_ROWS) as i64], |row| {
@@ -769,7 +830,8 @@ impl Store {
     pub fn item(&self, row: i64) -> Result<Item> {
         self.db()?
             .query_row(
-                "SELECT kind, payload, digest, preview FROM activity_payloads WHERE row=?1",
+                "SELECT kind, payload, digest, preview FROM activity_payloads
+                 WHERE row IN (SELECT row FROM visible_activity WHERE row=?1)",
                 [row],
                 |row| {
                     Ok(Item {
@@ -792,6 +854,51 @@ impl Store {
         Ok(())
     }
 
+    pub fn received_media_sources(&self) -> Result<Vec<(Uuid, String)>> {
+        let db = self.db()?;
+        let mut query = db.prepare(
+            "WITH sources AS (
+                SELECT a.peer_id AS id, coalesce(p.name, max(a.peer_name)) AS name
+                FROM activity a LEFT JOIN peers p ON p.id=a.peer_id
+                WHERE a.direction=1 AND a.kind IN (1, 4) AND a.peer_id!=''
+                GROUP BY a.peer_id
+             )
+             SELECT id, CASE WHEN count(*) OVER (PARTITION BY name)=1 THEN name
+                 ELSE name || ' (' || substr(id, 1, 8) || ')' END
+             FROM sources ORDER BY name COLLATE NOCASE, id",
+        )?;
+        Ok(query
+            .query_map([], |row| Ok((parse(row, 0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn delete_received_media(&self, peer: Uuid) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let peer = peer.to_string();
+        tx.execute(
+            "INSERT INTO deleted_media_receipts (peer_id, id, conversation_id, kind, digest, size, file_name)
+             SELECT peer_id, id, conversation_id, kind, digest, length(data),
+                 CASE WHEN kind=4 THEN preview END
+             FROM activity WHERE peer_id=?1 AND direction=1 AND kind IN (1, 4)",
+            [&peer],
+        )?;
+        tx.execute(
+            "UPDATE conversations SET dirty=1 WHERE id IN (
+                SELECT conversation_id FROM activity WHERE peer_id=?1 AND direction=1 AND kind=4
+             )",
+            [&peer],
+        )?;
+        tx.execute(
+            "DELETE FROM activity WHERE peer_id=?1 AND direction=1 AND kind IN (1, 4)",
+            [&peer],
+        )?;
+        tx.commit()?;
+        conversation::flush(&db, &self.directory).context(
+            "Received files and images were deleted. A local conversation archive still needs to be updated.",
+        )
+    }
+
     pub fn conversation(&self, id: Uuid, limit: usize) -> Result<Vec<ConversationEntry>> {
         let db = self.db()?;
         let peer = read_peer_by_id(&db, id)?.context("Device is no longer paired")?;
@@ -809,6 +916,17 @@ impl Store {
         let changed = conversation::mark_seen(&tx, rows)?;
         tx.commit()?;
         Ok(changed)
+    }
+
+    pub fn mark_reactions_seen(&self, peer: Uuid) -> Result<bool> {
+        Ok(self.db()?.execute(
+            "UPDATE conversation_status SET unread_reaction_at=NULL
+             WHERE unread_reaction_at IS NOT NULL AND message_row IN (
+                 SELECT a.row FROM activity a JOIN conversations c ON c.id=a.conversation_id
+                 JOIN peers p ON p.id=c.peer_id AND p.public_key=c.public_key WHERE p.id=?1
+             )",
+            [peer.to_string()],
+        )? != 0)
     }
 
     pub fn react(&self, row: i64, emoji: &str) -> Result<()> {
@@ -833,9 +951,66 @@ impl Store {
         Ok(changed)
     }
 
+    pub(crate) fn is_queued_online(
+        &self,
+        account: Uuid,
+        peer: Uuid,
+        message: Uuid,
+    ) -> Result<bool> {
+        Ok(self.db()?.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM activity a JOIN peers p ON p.id=a.peer_id
+                WHERE a.state=1 AND p.online_owner=?1 AND a.peer_id=?2 AND a.id=?3
+            )",
+            params![account.to_string(), peer.to_string(), message.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn pending_updates(&self, peer: &Peer) -> Result<Vec<conversation::Update>> {
         let db = self.db()?;
         conversation::pending_updates(&db, peer)
+    }
+
+    pub(crate) fn pending_removals(
+        &self,
+        peer: &Peer,
+    ) -> Result<Vec<conversation::removal::Removal>> {
+        let db = self.db()?;
+        conversation::removal::pending(&db, peer)
+    }
+
+    pub(crate) fn acknowledge_removals(
+        &self,
+        peer: &Peer,
+        removals: &[conversation::removal::Removal],
+    ) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        conversation::removal::acknowledge(&tx, peer, removals)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn receive_removals(
+        &self,
+        peer: &Peer,
+        removals: &[conversation::removal::Removal],
+    ) -> Result<bool> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let changed = conversation::removal::receive(&tx, peer, removals)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub(crate) fn claim_online_removal(
+        &self,
+        peer: &Peer,
+        removal: conversation::removal::Removal,
+    ) -> Result<bool> {
+        let db = self.db()?;
+        conversation::removal::claim_online(&db, peer, removal)
     }
 
     pub(crate) fn acknowledge_updates(
@@ -889,7 +1064,7 @@ impl Store {
         Ok(self.db()?.query_row(
             "SELECT count(DISTINCT id) FILTER (WHERE kind IN (0, 1)),
              count(*) FILTER (WHERE state=2), count(*) FILTER (WHERE direction=1),
-             count(*) FILTER (WHERE state=1) FROM activity",
+             count(*) FILTER (WHERE state=1) FROM visible_activity",
             [],
             |row| {
                 Ok(Stats {
@@ -1087,21 +1262,56 @@ fn queue_usage(conn: &Connection) -> Result<(usize, usize)> {
 }
 
 fn check_receipt(conn: &Connection, peer: &Peer, header: &Header) -> Result<bool> {
+    let peer_id = peer.device.id.to_string();
+    let id = header.id.to_string();
     if header.kind.is_conversation() {
-        return conversation::already_received(conn, peer, header);
-    }
-    let digest: Option<[u8; 32]> = conn
+        if conversation::removal::was_removed(conn, peer, header)?
+            || conversation::already_received(conn, peer, header)?
+        {
+            return Ok(true);
+        }
+    } else if let Some(digest) = conn
         .query_row(
             "SELECT digest FROM receipts WHERE peer_id=?1 AND id=?2",
-            params![peer.device.id.to_string(), header.id.to_string()],
-            |row| row.get(0),
+            params![peer_id, id],
+            |row| row.get::<_, [u8; 32]>(0),
+        )
+        .optional()?
+    {
+        ensure!(
+            digest == header.digest,
+            "Transfer ID was already used with different data"
+        );
+        return Ok(true);
+    }
+    let deleted = conn
+        .query_row(
+            "SELECT d.digest, d.kind, d.size, d.file_name
+             FROM deleted_media_receipts d LEFT JOIN conversations c ON c.id=d.conversation_id
+             WHERE d.peer_id=?1 AND d.id=?2 AND (d.conversation_id='' OR c.public_key=?3)
+             ORDER BY ((d.conversation_id!='')=?4) DESC LIMIT 1",
+            params![peer_id, id, peer.public_key, header.kind.is_conversation()],
+            |row| {
+                Ok((
+                    row.get::<_, [u8; 32]>(0)?,
+                    read_kind(row, 1)?,
+                    row.get::<_, i64>(2)? as usize,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
         )
         .optional()?;
-    match digest {
-        Some(digest) if digest == header.digest => Ok(true),
-        Some(_) => bail!("Transfer ID was already used with different data"),
-        None => Ok(false),
-    }
+    let Some((digest, kind, size, name)) = deleted else {
+        return Ok(false);
+    };
+    ensure!(
+        digest == header.digest
+            && kind == header.kind
+            && size == header.size
+            && name.as_deref() == header.file_name.as_deref(),
+        "Transfer ID was already used with different data"
+    );
+    Ok(true)
 }
 
 fn trim_history(conn: &Connection) -> Result<()> {
@@ -1325,6 +1535,117 @@ mod tests {
     }
 
     #[test]
+    fn deleting_received_media_preserves_receipts_and_other_data() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cache_key = [7; 32];
+        let store = Store::open(directory.path(), "Receiver", &cache_key)?;
+        let trust = |name: &str, key: [u8; 32]| -> Result<Peer> {
+            let device = Device {
+                id: Uuid::new_v4(),
+                name: name.into(),
+                platform: "linux".into(),
+            };
+            store.trust(&device, &key, "127.0.0.1:47473".parse()?, None)?;
+            store.authenticate(device.id, &key)
+        };
+        let sender = trust("Sender", [8; 32])?;
+        let other = trust("Other", [9; 32])?;
+        let header = |item: &Item, message_group| Header {
+            id: Uuid::now_v7(),
+            kind: item.kind,
+            size: item.data.len(),
+            digest: item.digest,
+            file_name: item.file_name().map(str::to_owned),
+            message_group,
+        };
+        let file = Item::file("attachment.txt", b"file contents".to_vec())?;
+        let text = Item::text(Kind::Chat, "Text in the same message")?;
+        let group = Some(Uuid::now_v7());
+        let mut file_header = header(&file, group);
+        let file_row = store
+            .record_incoming(&sender, &file_header, &file)?
+            .unwrap();
+        let other_row = store.record_incoming(&other, &file_header, &file)?.unwrap();
+        let text_row = store
+            .record_incoming(&sender, &header(&text, group), &text)?
+            .unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png)?;
+        let image = Item::png(png.into_inner())?;
+        let image_header = header(&image, None);
+        let image_row = store
+            .record_incoming(&sender, &image_header, &image)?
+            .unwrap();
+        let sent_file = store.queue(sender.device.id, &file)?;
+        let sent_image = store.queue(sender.device.id, &image)?;
+        store.acknowledge(sent_file)?;
+        assert!(store.mark_seen(&[file_row, text_row, other_row])?);
+        store.flush_archives()?;
+        let archive = store.conversation_archive(sender.device.id)?.unwrap();
+        let other_archive = store.conversation_archive(other.device.id)?.unwrap();
+        let original_archive = std::fs::read(&archive)?;
+        let original_other_archive = std::fs::read(&other_archive)?;
+        let export = tempfile::tempdir()?;
+        let backup = store.backup_conversation(sender.device.id, export.path())?;
+        let manifest = std::fs::read(backup.join("conversation.json"))?;
+        // An image receipt can age out before its activity row is removed.
+        store.db()?.execute("DELETE FROM receipts", [])?;
+
+        store.delete_received_media(sender.device.id)?;
+        store.delete_received_media(sender.device.id)?;
+        assert!(store.item(file_row).is_err());
+        assert!(store.item(image_row).is_err());
+        for row in [text_row, sent_file, sent_image, other_row] {
+            assert!(store.item(row).is_ok());
+        }
+        store.forget(other.device.id)?;
+        assert_eq!(
+            store.received_media_sources()?,
+            [(other.device.id, other.device.name.clone())]
+        );
+        assert_eq!(
+            store.conversation_archive(sender.device.id)?,
+            Some(archive.clone())
+        );
+        assert_ne!(std::fs::read(archive)?, original_archive);
+        assert_eq!(std::fs::read(other_archive)?, original_other_archive);
+        assert_eq!(std::fs::read(backup.join("conversation.json"))?, manifest);
+        {
+            let db = store.db()?;
+            let mut query =
+                db.prepare("SELECT message_row FROM conversation_status ORDER BY message_row")?;
+            let status_rows = query
+                .query_map([], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(status_rows, [other_row, text_row]);
+        }
+
+        drop(store);
+        let store = Store::open(directory.path(), "Receiver", &cache_key)?;
+        assert!(store.already_received(&sender, &file_header)?);
+        assert!(
+            store
+                .record_incoming(&sender, &file_header, &file)?
+                .is_none()
+        );
+        assert!(store.already_received(&sender, &image_header)?);
+        assert!(
+            store
+                .record_incoming(&sender, &image_header, &image)?
+                .is_none()
+        );
+        assert!(!store.already_received(&other, &image_header)?);
+        file_header.file_name = Some("different.txt".into());
+        assert!(store.already_received(&sender, &file_header).is_err());
+        file_header.file_name = Some("attachment.txt".into());
+        file_header.digest[0] ^= 1;
+        assert!(store.already_received(&sender, &file_header).is_err());
+        assert!(store.item(file_row).is_err());
+        assert!(store.item(image_row).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn retry_and_cancel_stay_within_one_composed_message() -> Result<()> {
         let profile = tempfile::tempdir()?;
         let store = Store::open(profile.path(), "Sender", &[7; 32])?;
@@ -1350,16 +1671,104 @@ mod tests {
         assert!(store.due()?.is_empty());
         store.retry_message(grouped)?;
         assert_eq!(store.due()?.len(), 1);
-        store.cancel(grouped)?;
+        let group_rows = store.conversation(peer.id, 3)?;
+        store.cancel(group_rows[0].row)?;
+        for part in &group_rows[..2] {
+            assert!(store.item(part.row).is_err());
+            assert!(!store.mark_dispatched(part.row)?);
+            store.acknowledge(part.row)?;
+        }
         let entries = store.conversation(peer.id, 3)?;
-        assert!(
-            entries[..2]
-                .iter()
-                .all(|entry| entry.state == TransferState::Cancelled)
-        );
-        assert_eq!(entries[2].row, standalone);
-        assert_eq!(entries[2].state, TransferState::Queued);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].row, standalone);
+        assert_eq!(entries[0].state, TransferState::Queued);
         assert!(store.due()?.is_empty());
+
+        let grouped = store.queue_items(peer.id, &[&text, &attachment])?;
+        let delivered = store.conversation(peer.id, 1)?[0].row;
+        store.acknowledge(delivered)?;
+        store.cancel(grouped)?;
+        let entries = store.conversation(peer.id, 1)?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].row, delivered);
+        assert_eq!(entries[0].state, TransferState::Delivered);
+
+        let legacy = store.queue(peer.id, &Item::text(Kind::Chat, "Old cancelled message")?)?;
+        store
+            .db()?
+            .execute("UPDATE activity SET state=3 WHERE row=?1", [legacy])?;
+        assert_eq!(store.conversation(peer.id, 1)?[0].row, delivered);
+        assert_eq!(
+            store.conversation_summaries()?[0].preview,
+            "With attachment"
+        );
+        let backup = store.backup_conversation(peer.id, profile.path())?;
+        let backup = std::fs::read_to_string(backup.join("conversation.json"))?;
+        assert!(!backup.contains("Old cancelled message"));
+        assert!(!backup.contains("note.txt"));
+        Ok(())
+    }
+
+    #[test]
+    fn unread_reactions_clear_on_view_without_rearming_on_repeat_updates() -> Result<()> {
+        let profile = tempfile::tempdir()?;
+        let key = [7; 32];
+        let store = Store::open(profile.path(), "Sender", &key)?;
+        let device = Device {
+            id: Uuid::new_v4(),
+            name: "Peer".into(),
+            platform: "linux".into(),
+        };
+        store.trust(&device, &[8; 32], "127.0.0.1:47473".parse()?, None)?;
+        let peer = store.peer(device.id)?.context("Missing peer")?;
+        let row = store.queue(device.id, &Item::text(Kind::Chat, "Hello")?)?;
+        let (header, _) = store.outgoing_payload(row)?.context("Missing message")?;
+        store.acknowledge(row)?;
+        let update = |revision, seen, reaction: Option<&str>| -> Result<conversation::Update> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "id": header.id,
+                "outgoing": false,
+                "revision": revision,
+                "seen": seen,
+                "reaction": reaction,
+            }))?)
+        };
+        assert!(store.receive_updates(&peer, &[update(1, false, None)?])?);
+        assert!(!store.conversation_summaries()?[0].unread);
+        let reaction = update(2, false, Some("😆"))?;
+        assert!(store.receive_updates(&peer, std::slice::from_ref(&reaction))?);
+        drop(store);
+
+        let store = Store::open(profile.path(), "Sender", &key)?;
+        let summary = store.conversation_summaries()?.remove(0);
+        assert!(summary.unread);
+        assert_eq!(summary.preview, "Reacted 😆 to your message");
+        assert!(summary.unread_reaction);
+        assert!(store.mark_reactions_seen(device.id)?);
+        assert!(!store.conversation_summaries()?[0].unread);
+        assert!(!store.receive_updates(&peer, &[reaction])?);
+        assert!(store.receive_updates(&peer, &[update(3, true, Some("😆"))?])?);
+        assert!(!store.conversation_summaries()?[0].unread);
+        assert!(store.receive_updates(&peer, &[update(4, true, Some("👍"))?])?);
+        assert!(store.conversation_summaries()?[0].unread);
+        assert!(store.receive_updates(&peer, &[update(5, true, None)?])?);
+        assert!(!store.conversation_summaries()?[0].unread);
+
+        let incoming = Item::text(Kind::Chat, "New message")?;
+        let header = Header {
+            id: Uuid::now_v7(),
+            kind: Kind::Chat,
+            size: incoming.data().len(),
+            digest: incoming.digest,
+            file_name: None,
+            message_group: None,
+        };
+        let received = store
+            .record_incoming(&peer, &header, &incoming)?
+            .context("Missing received row")?;
+        assert!(store.conversation_summaries()?[0].unread);
+        assert!(store.mark_seen(&[received])?);
+        assert!(!store.conversation_summaries()?[0].unread);
         Ok(())
     }
 }

@@ -49,11 +49,11 @@ impl Session {
     pub fn validate(mut self) -> Result<Self> {
         ensure!(
             !self.tokens.access_token.is_empty() && !self.tokens.refresh_token.is_empty(),
-            "Supabase returned an incomplete session"
+            "The online service returned an incomplete session."
         );
         ensure!(
             !self.user.id.is_nil(),
-            "Supabase returned an invalid account"
+            "The online service returned an invalid account."
         );
         if self.expires_at == 0 {
             self.expires_at = now().saturating_add(self.expires_in);
@@ -71,6 +71,9 @@ pub(super) struct ApiError {
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.code == "over_email_send_rate_limit" {
+            return f.write_str(&self.message);
+        }
         write!(f, "{} (HTTP {})", self.message, self.status.as_u16())
     }
 }
@@ -88,14 +91,12 @@ impl Api {
         match (url, key) {
             (None, None) => Ok(None),
             (Some(url), Some(key)) => Self::new(&url, key).map(Some),
-            _ => anyhow::bail!(
-                "Set both the Supabase project URL and publishable key to use Online."
-            ),
+            _ => anyhow::bail!("Online setup is incomplete in this build."),
         }
     }
 
     pub(super) fn new(url: &str, key: String) -> Result<Self> {
-        let mut url = Url::parse(url).context("Invalid Supabase project URL")?;
+        let mut url = Url::parse(url).context("Invalid online service address.")?;
         let allowed = url.scheme() == "https"
             || cfg!(test) && url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
         ensure!(
@@ -106,14 +107,14 @@ impl Api {
                 && url.path() == "/"
                 && url.query().is_none()
                 && url.fragment().is_none(),
-            "Enter the HTTPS origin of the Supabase project"
+            "The online service address must be an HTTPS origin."
         );
         ensure!(
             key.starts_with("sb_publishable_")
                 && key
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
-            "Use the Supabase publishable key for Online"
+            "The online service key is invalid."
         );
         url.set_path("/");
         let http = Client::builder()
@@ -129,7 +130,7 @@ impl Api {
     }
 
     fn request(&self, method: Method, path: &str, session: Option<&Session>) -> RequestBuilder {
-        let url = self.url.join(path).expect("static Supabase endpoint");
+        let url = self.url.join(path).expect("static online endpoint");
         let request = self.http.request(method, url).header("apikey", &self.key);
         match session {
             Some(session) => request.bearer_auth(&session.tokens.access_token),
@@ -139,6 +140,10 @@ impl Api {
 
     pub fn rest(&self, method: Method, table: &str, session: &Session) -> RequestBuilder {
         self.request(method, &format!("rest/v1/{table}"), Some(session))
+    }
+
+    pub fn storage(&self, method: Method, path: &str, session: &Session) -> RequestBuilder {
+        self.request(method, &format!("storage/v1/object/{path}"), Some(session))
     }
 
     pub async fn auth(
@@ -156,20 +161,18 @@ impl Api {
     }
 
     pub async fn refresh(&self, session: &Session) -> Result<Session> {
-        let next = self
+        let response = self
             .auth(
                 Method::POST,
                 "token?grant_type=refresh_token",
                 serde_json::json!({ "refresh_token": session.tokens.refresh_token }),
                 None,
             )
-            .await?
-            .json::<Session>()
-            .await?
-            .validate()?;
+            .await?;
+        let next = json_body::<Session>(response).await?.validate()?;
         ensure!(
             next.user.id == session.user.id,
-            "Supabase changed the session account"
+            "The online session returned a different account."
         );
         Ok(next)
     }
@@ -181,7 +184,15 @@ impl Api {
 }
 
 pub(super) async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
-    Ok(send(request).await?.json().await?)
+    json_body(send(request).await?).await
+}
+
+pub(super) async fn json_body<T: DeserializeOwned>(response: Response) -> Result<T> {
+    response
+        .json()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("The online service returned an unreadable response.")
 }
 
 pub(super) async fn send(request: RequestBuilder) -> Result<Response> {
@@ -189,7 +200,7 @@ pub(super) async fn send(request: RequestBuilder) -> Result<Response> {
         .send()
         .await
         .map_err(|error| error.without_url())
-        .context("Could not reach Supabase")?;
+        .context("Could not reach the online service.")?;
     if response.status().is_success() {
         return Ok(response);
     }
@@ -198,15 +209,16 @@ pub(super) async fn send(request: RequestBuilder) -> Result<Response> {
     let code = body
         .get("error_code")
         .or_else(|| body.get("code"))
+        .or_else(|| body.get("error"))
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
     let fallback = if status == StatusCode::TOO_MANY_REQUESTS {
         "Too many requests. Try again in a moment."
     } else {
-        "Supabase rejected the request."
+        "The online request could not be completed."
     };
-    let message: String = body
+    let mut message: String = body
         .get("msg")
         .or_else(|| body.get("message"))
         .or_else(|| body.get("error_description"))
@@ -216,6 +228,9 @@ pub(super) async fn send(request: RequestBuilder) -> Result<Response> {
         .filter(|ch| !ch.is_control())
         .take(220)
         .collect();
+    if message.trim().is_empty() || message.to_ascii_lowercase().contains("supabase") {
+        message = fallback.to_owned();
+    }
     Err(ApiError {
         status,
         code,

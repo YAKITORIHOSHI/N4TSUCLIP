@@ -7,7 +7,11 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{Device, Item, Kind, conversation::Update, model::valid_file_name};
+use crate::{
+    Device, Item, Kind,
+    conversation::{Update, removal::Removal},
+    model::valid_file_name,
+};
 
 const PROLOGUE: &[u8] = b"N4TSUCLIP LAN 1";
 const NOISE: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
@@ -81,6 +85,8 @@ pub(crate) enum Request {
         port: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         updates: Option<Vec<Update>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removals: Vec<Removal>,
     },
     Transfer {
         from: Uuid,
@@ -93,6 +99,7 @@ pub(crate) enum Request {
 pub(crate) enum Reply {
     Ready,
     Updated,
+    UpdatedWithRemovals,
     Pair { device: Device, port: u16 },
     Decision(bool),
     SendData,

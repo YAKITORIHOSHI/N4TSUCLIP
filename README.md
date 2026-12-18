@@ -4,15 +4,15 @@ N4TSUCLIP syncs clipboards, private conversations, and files between desktop and
 
 ## Run
 
-Get the installer and portable executables from [GitHub Releases](https://github.com/YAKITORIHOSHI/N4TSUCLIP/releases). The paths below refer to copies kept in the local `LAUNCHER` folder.
+Get the installer and portable executables from [the latest GitHub release](https://github.com/YAKITORIHOSHI/N4TSUCLIP/releases/latest).
 
-On Windows 10 or 11 x64, run `N4TSUCLIP-Setup-0.1.8-x64.msi`. On Windows 11 ARM64, run `N4TSUCLIP-Setup-0.1.8-arm64.msi`. Select **Install**, then open **N4TSUCLIP** from Start. The installer sets up the app for the current user. `WINDOWS.exe` and `WINDOWS_ARM64.exe` are the portable alternatives for the respective architectures. The Windows app renders through Direct3D 12 or Vulkan and can use software adapters exposed by those runtimes.
+On Windows 10 or 11 x64, run the installer ending in `-x64.msi`. On Windows 11 ARM64, use the one ending in `-arm64.msi`. Select **Install**, then open **N4TSUCLIP** from Start. The installer sets up the app for the current user. `WINDOWS.exe` and `WINDOWS_ARM64.exe` are the portable alternatives for the respective architectures. The Windows app renders through Direct3D 12 or Vulkan and can use software adapters exposed by those runtimes.
 
 Windows builds are currently unsigned. SmartScreen may show an unknown-publisher or reputation warning. The release includes `SHA256SUMS` for checking downloaded files with `Get-FileHash`. [Microsoft’s SmartScreen guidance](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
 
 Use `UBUNTU` on x64 for Linux Mint, Fedora, or Ubuntu 24.04 and 26.04 LTS. Use `UBUNTU_ARM64` on Ubuntu 24.04 LTS ARM64. Mark the downloaded file executable with `chmod +x` before launching it. The x64 release uses a glibc 2.35 baseline and the ARM64 release uses 2.39. Both use the system's desktop OpenGL libraries. The first launch registers the app in the desktop application menu. Keep the executable at its launch location or run it again after moving it.
 
-On Android 7.0 or later, download `N4TSUCLIP-Android-0.1.8.apk` from the release and open it on your device. Install it over an existing release to keep your profile and conversations. Open **Devices** to choose **LAN** or **Online**. On Android 17, use **Allow local network** before pairing over LAN. Clipboard sync reads new copies while the Android app has focus. [Android source and build instructions](N4TSUCLIP_APK/README.md)
+On Android 7.0 or later, download the `N4TSUCLIP-Android` APK from the release and open it on your device. Install it over an existing release to keep your profile and conversations. Open **Devices** to choose **LAN** or **Online**. On Android 17, use **Allow local network** before pairing over LAN. Clipboard sync reads new copies while the Android app has focus. [Android source and build instructions](N4TSUCLIP_APK/README.md)
 
 To build from source, install Rust 1.92 or newer, Perl, and a native C toolchain for the bundled SQLCipher and OpenSSL build. Use the Visual Studio C++ Build Tools and a native Perl on Windows, the Xcode Command Line Tools on macOS, or a C compiler and a desktop OpenGL stack on Linux.
 
@@ -46,6 +46,8 @@ TCP uses port **47473** by default on IPv4 and, when available, IPv6. Local disc
 The **Pair a device** dialog lists this device's usable addresses and listening port. For Tailscale, enter the other device’s `100.x.x.x` or Tailscale IPv6 address. Use the other device’s routed private address with VPNs such as WireGuard or ZeroTier. [Tailscale addresses](https://tailscale.com/docs/reference/reserved-ip-addresses)
 
 In Conversations, **Sent** means the payload left your device and is awaiting acknowledgment. **Delivered** means the recipient’s app saved it. **Seen** means it appeared in their focused conversation. Both devices need 0.1.7 or later to exchange reactions and seen receipts.
+
+Use **Unsent for me** to remove a message from your own conversation. **Unsent for all** queues removal for the paired device and retries after a reconnect. Both devices need 0.1.9 or later for message removal to sync. The Online setup guide covers the encrypted removal inbox and automatic attachment downloads. [Online setup](docs/online.md)
 
 ## Share new copies with every paired device
 

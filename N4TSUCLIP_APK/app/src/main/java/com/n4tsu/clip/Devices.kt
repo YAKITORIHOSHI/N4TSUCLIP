@@ -98,12 +98,17 @@ internal fun DevicesPane(
     forget: (String) -> Unit,
     copyAddress: (String) -> Unit,
     openChat: (String) -> Unit,
+    loadReceivedMediaSources: (((List<JSONObject>) -> Unit) -> Unit)? = null,
+    deleteReceivedMedia: (String) -> Unit = {},
     online: @Composable () -> Unit,
 ) {
     val focus = LocalFocusManager.current
     var address by rememberSaveable { mutableStateOf("") }
     var useOnline by rememberSaveable { mutableStateOf(false) }
     var confirmForget by remember { mutableStateOf<JSONObject?>(null) }
+    var mediaSources by remember { mutableStateOf<List<JSONObject>?>(null) }
+    var mediaSource by remember { mutableStateOf<JSONObject?>(null) }
+    var chooseMediaSource by remember { mutableStateOf(false) }
     val enabled = snapshot.optBoolean("sync")
     val endpoints = snapshot.optJSONArray("endpoints")
     val devices = snapshot.entries("devices")
@@ -181,6 +186,16 @@ internal fun DevicesPane(
             Text("New copies sync while N4TSUCLIP has focus.", style = MaterialTheme.typography.bodySmall)
             OutlinedButton({ sync(!enabled) }, enabled = !busy) { Text(if (enabled) "Pause sync" else "Enable sync") }
         }
+        if (loadReceivedMediaSources != null) item {
+            Text("Local history", style = MaterialTheme.typography.titleMedium)
+            OutlinedButton({
+                loadReceivedMediaSources { sources ->
+                    mediaSource = sources.singleOrNull()
+                    chooseMediaSource = false
+                    mediaSources = sources
+                }
+            }, enabled = !busy) { Text("Delete received files and images") }
+        }
         item { Text("Paired devices", style = MaterialTheme.typography.titleMedium) }
         if (devices.isEmpty()) item { Text("Paired devices will appear here.", style = MaterialTheme.typography.bodyMedium) }
         items(devices, key = { it.getString("id") }) { device ->
@@ -208,6 +223,37 @@ internal fun DevicesPane(
             text = { Text("You’ll need to pair again before sending. Pending transfers for this device will be cancelled.") },
             confirmButton = { Button({ confirmForget = null; forget(device.getString("id")) }) { Text("Forget device") } },
             dismissButton = { OutlinedButton({ confirmForget = null }) { Text("Keep device") } },
+        )
+    }
+    mediaSources?.let { sources ->
+        AlertDialog(
+            onDismissRequest = { mediaSources = null },
+            title = { Text("Delete received files and images?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Permanently delete N4TSUCLIP’s local copies of attachments and clipboard images sent by the selected device.")
+                    Box {
+                        OutlinedButton({ chooseMediaSource = true }) {
+                            Text(mediaSource?.getString("name") ?: "Choose a sending device")
+                        }
+                        DropdownMenu(chooseMediaSource, { chooseMediaSource = false }) {
+                            for (source in sources) {
+                                TextButton({
+                                    mediaSource = source
+                                    chooseMediaSource = false
+                                }) { Text(source.getString("name")) }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button({
+                    mediaSource?.let { deleteReceivedMedia(it.getString("id")) }
+                    mediaSources = null
+                }, enabled = !busy && mediaSource != null) { Text("Delete files and images") }
+            },
+            dismissButton = { OutlinedButton({ mediaSources = null }) { Text("Cancel") } },
         )
     }
 }

@@ -1,3 +1,6 @@
+mod files;
+mod removals;
+
 use aes_siv::{KeyInit, siv::Aes256Siv};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -10,7 +13,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    Event, MAX_FILE_BYTES, Peer, Store, conversation::Update, store::Outgoing, wire::Header,
+    Event, Kind, MAX_FILE_BYTES, Peer, Store, conversation::Update, store::Outgoing, wire::Header,
 };
 
 use super::api::{Api, Session, read, send};
@@ -131,6 +134,8 @@ struct Link {
     device: Uuid,
     recipient: Uuid,
     target: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    storage_relay: Option<bool>,
 }
 
 pub(super) async fn add_link(
@@ -140,17 +145,27 @@ pub(super) async fn add_link(
     recipient: Uuid,
     target: Uuid,
 ) -> Result<()> {
-    send(
+    let mut link = Link {
+        owner: session.user.id,
+        device,
+        recipient,
+        target,
+        storage_relay: Some(true),
+    };
+    let request = |link: &Link| {
         api.rest(Method::POST, LINKS, session)
             .header("Prefer", "resolution=ignore-duplicates,return=minimal")
-            .json(&Link {
-                owner: session.user.id,
-                device,
-                recipient,
-                target,
-            }),
-    )
-    .await?;
+            .json(link)
+    };
+    match send(request(&link)).await {
+        Err(error) if files::schema_missing(&error) => {
+            link.storage_relay = None;
+            send(request(&link)).await?;
+        }
+        result => {
+            result?;
+        }
+    }
     Ok(())
 }
 
@@ -166,6 +181,14 @@ pub(super) async fn prune_links(
         ("device", format!("eq.{device}")),
     ];
     let links: Vec<Link> = read(api.rest(Method::GET, LINKS, session).query(&filters)).await?;
+    if links.iter().any(|link| link.storage_relay == Some(false)) {
+        send(
+            api.rest(Method::PATCH, LINKS, session)
+                .query(&filters)
+                .json(&json!({ "storage_relay": true })),
+        )
+        .await?;
+    }
     for link in links {
         if !peers.iter().any(|peer| {
             peer.device.id == link.target && peer.online == Some((link.owner, link.recipient))
@@ -188,7 +211,7 @@ pub(super) async fn prune_links(
             .await?;
         }
     }
-    Ok(())
+    files::prune(api, session, device, store).await
 }
 
 fn pack(notice: &Notice, payload: &[u8]) -> Result<Vec<u8>> {
@@ -356,20 +379,8 @@ async fn receive(
         let (notice, bytes) = download(api, session, &marker, &key).await?;
         let transfer = match notice {
             Notice::Item { header } => {
-                ensure!(
-                    header.id == from.message,
-                    "Online transfer ID did not match"
-                );
-                header.validate()?;
-                let item = header.item(bytes)?;
-                if let Some(row) = store.record_incoming(&peer, &header, &item)? {
-                    let _ = events.send(Event::Incoming {
-                        row,
-                        peer: peer.device.id,
-                        name: peer.device.name,
-                        kind: header.kind,
-                    });
-                }
+                validate_header(from, &header)?;
+                record_received(store, events, &peer, &header, bytes)?;
                 true
             }
             Notice::Updates { updates } => {
@@ -398,6 +409,33 @@ async fn receive(
             cleanup
         })
         .await?;
+    }
+    Ok(())
+}
+
+fn validate_header(envelope: Envelope, header: &Header) -> Result<()> {
+    ensure!(
+        header.id == envelope.message,
+        "Online transfer ID did not match"
+    );
+    header.validate()
+}
+
+fn record_received(
+    store: &Store,
+    events: &broadcast::Sender<Event>,
+    peer: &Peer,
+    header: &Header,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    let item = header.item(bytes)?;
+    if let Some(row) = store.record_incoming(peer, header, &item)? {
+        let _ = events.send(Event::Incoming {
+            row,
+            peer: peer.device.id,
+            name: peer.device.name.clone(),
+            kind: header.kind,
+        });
     }
     Ok(())
 }
@@ -445,6 +483,11 @@ async fn deliver(
             return Ok(true);
         }
     } else {
+        if matches!(delivery.kind, Kind::File | Kind::Image)
+            && files::peer_supports_storage(api, session, envelope).await?
+        {
+            return files::deliver(api, session, store, delivery, envelope, &key).await;
+        }
         let Some((header, payload)) = store.outgoing_payload(delivery.row)? else {
             return Ok(false);
         };
@@ -477,7 +520,14 @@ pub(super) async fn tick(
         return Ok(());
     }
     let private = Zeroizing::new(store.private_key()?);
+    let incoming_removals = removals::receive(api, session, device, store, events, &private).await;
+    let mut outgoing_removals = Ok(());
+    for peer in &peers {
+        let next = removals::publish_pending(api, session, device, store, peer, &private).await;
+        outgoing_removals = outgoing_removals.and(next);
+    }
     let incoming = receive(api, session, device, store, events, &private).await;
+    let incoming_files = files::receive(api, session, device, store, events, &private).await;
     for delivery in store.due_for(Some(session.user.id))? {
         let Some(peer) = peers.iter().find(|peer| peer.device.id == delivery.peer) else {
             continue;
@@ -525,5 +575,8 @@ pub(super) async fn tick(
             store.acknowledge_updates(&peer, updates)?;
         }
     }
-    incoming
+    incoming_removals
+        .and(outgoing_removals)
+        .and(incoming)
+        .and(incoming_files)
 }

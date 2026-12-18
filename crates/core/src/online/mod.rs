@@ -23,9 +23,19 @@ use zeroize::Zeroizing;
 
 use crate::{Device, Event, Store, now};
 
-use self::api::{Api, ApiError, Session};
+use self::api::{Api, ApiError, Session, json_body};
 
 const INVITE_PREFIX: &str = "n4tsuclip-online-v1:";
+
+pub const NEW_PASSWORD_REQUIREMENTS: &str = "Use at least 8 characters with an uppercase letter, a lowercase letter, a number, and a symbol.";
+
+pub fn meets_password_requirements(password: &str) -> bool {
+    password.chars().count() >= 8
+        && password.bytes().any(|byte| byte.is_ascii_uppercase())
+        && password.bytes().any(|byte| byte.is_ascii_lowercase())
+        && password.bytes().any(|byte| byte.is_ascii_digit())
+        && password.bytes().any(|byte| byte.is_ascii_punctuation())
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -53,6 +63,13 @@ pub enum OnlineAction {
         code: String,
         password: String,
     },
+    SendPasswordChangeCode,
+    VerifyPasswordChangeCode {
+        code: String,
+    },
+    ChangePassword {
+        password: String,
+    },
     Logout,
     Invite,
     Pair {
@@ -66,6 +83,8 @@ pub enum OnlineReply {
     Notice(String),
     ConfirmEmail,
     ResetEmailSent,
+    PasswordChangeCodeSent,
+    PasswordChangeVerified,
     Invite(String),
 }
 
@@ -88,12 +107,44 @@ struct Invite {
 struct Auth {
     session: Option<Session>,
     recovery: Option<Recovery>,
+    verified_change: Option<Session>,
 }
 
 struct Recovery {
     email: String,
     code: Zeroizing<String>,
     session: Session,
+}
+
+impl Auth {
+    async fn send_recovery_code(&mut self, api: &Api, email: &str) -> Result<()> {
+        self.recovery = None;
+        api.auth(Method::POST, "recover", json!({ "email": email }), None)
+            .await?;
+        Ok(())
+    }
+
+    async fn recovery_session(
+        &mut self,
+        api: &Api,
+        email: &str,
+        code: Zeroizing<String>,
+    ) -> Result<Session> {
+        if let Some(saved) = &self.recovery
+            && saved.email == email
+            && saved.code.trim() == code.trim()
+            && saved.session.expires_at > now()
+        {
+            return Ok(saved.session.clone());
+        }
+        let session = verify(api, email, &code, "recovery").await?;
+        self.recovery = Some(Recovery {
+            email: email.to_owned(),
+            code,
+            session: session.clone(),
+        });
+        Ok(session)
+    }
 }
 
 pub(crate) struct Online {
@@ -147,7 +198,7 @@ impl Online {
             events,
             auth: Mutex::new(Auth {
                 session,
-                recovery: None,
+                ..Auth::default()
             }),
             status: RwLock::new(status),
             changed: watch::channel(()).0,
@@ -211,38 +262,28 @@ impl Online {
         let api = self
             .api
             .as_ref()
-            .context("Online is unavailable. Configure the Supabase project for this build.")?;
+            .context("Online is unavailable in this build.")?;
         let mut auth = self.auth.lock().await;
         match action {
             OnlineAction::Login { email, password } => {
                 let password = Zeroizing::new(password);
-                let session = api
-                    .auth(
-                        Method::POST,
-                        "token?grant_type=password",
-                        json!({ "email": address(&email)?, "password": password.as_str() }),
-                        None,
-                    )
-                    .await?
-                    .json::<Session>()
-                    .await?
-                    .validate()?;
+                let session = password_session(api, address(&email)?, &password).await?;
                 auth.recovery = None;
+                auth.verified_change = None;
                 self.save(api, &mut auth, Some(session))?;
                 Ok(OnlineReply::Notice("Signed in to Online.".into()))
             }
             OnlineAction::Register { email, password } => {
                 let password = Zeroizing::new(password);
-                let body: serde_json::Value = api
+                let response = api
                     .auth(
                         Method::POST,
                         "signup",
                         json!({ "email": address(&email)?, "password": new_password(&password)? }),
                         None,
                     )
-                    .await?
-                    .json()
                     .await?;
+                let body: serde_json::Value = json_body(response).await?;
                 if body
                     .get("access_token")
                     .is_some_and(serde_json::Value::is_string)
@@ -272,14 +313,7 @@ impl Online {
                 Ok(OnlineReply::ConfirmEmail)
             }
             OnlineAction::Recover { email } => {
-                auth.recovery = None;
-                api.auth(
-                    Method::POST,
-                    "recover",
-                    json!({ "email": address(&email)? }),
-                    None,
-                )
-                .await?;
+                auth.send_recovery_code(api, address(&email)?).await?;
                 Ok(OnlineReply::ResetEmailSent)
             }
             OnlineAction::Reset {
@@ -291,40 +325,63 @@ impl Online {
                 let code = Zeroizing::new(code);
                 let email = address(&email)?;
                 let password = new_password(&password)?;
-                let session = match &auth.recovery {
-                    Some(saved)
-                        if saved.email == email
-                            && saved.code.trim() == code.trim()
-                            && saved.session.expires_at > now() =>
-                    {
-                        saved.session.clone()
-                    }
-                    _ => {
-                        let session = verify(api, email, &code, "recovery").await?;
-                        auth.recovery = Some(Recovery {
-                            email: email.to_owned(),
-                            code,
-                            session: session.clone(),
-                        });
-                        session
-                    }
-                };
-                api.auth(
-                    Method::PUT,
-                    "user",
-                    json!({ "password": password }),
-                    Some(&session),
-                )
-                .await?;
+                let session = auth.recovery_session(api, email, code).await?;
+                update_password(api, &session, password).await?;
                 auth.recovery = None;
                 let _ = api.sign_out(&session).await;
                 Ok(OnlineReply::Notice(
                     "Password updated. Sign in with your new password.".into(),
                 ))
             }
+            OnlineAction::SendPasswordChangeCode => {
+                let session = self.session(api, &mut auth).await?;
+                let email = session
+                    .user
+                    .email
+                    .as_deref()
+                    .context("Your account has no email address")?;
+                auth.send_recovery_code(api, email).await?;
+                auth.verified_change = None;
+                Ok(OnlineReply::PasswordChangeCodeSent)
+            }
+            OnlineAction::VerifyPasswordChangeCode { code } => {
+                let code = Zeroizing::new(code);
+                let active = self.session(api, &mut auth).await?;
+                let email = active
+                    .user
+                    .email
+                    .as_deref()
+                    .context("Your account has no email address")?;
+                let session = verify(api, email, &code, "recovery").await?;
+                if session.user.id != active.user.id {
+                    let _ = api.sign_out(&session).await;
+                    anyhow::bail!("The email code belongs to a different account.");
+                }
+                auth.verified_change = Some(session);
+                Ok(OnlineReply::PasswordChangeVerified)
+            }
+            OnlineAction::ChangePassword { password } => {
+                let password = Zeroizing::new(password);
+                let password = new_password(&password)?;
+                let active = self.session(api, &mut auth).await?;
+                let session = auth
+                    .verified_change
+                    .as_ref()
+                    .filter(|verified| {
+                        verified.user.id == active.user.id && verified.expires_at > now()
+                    })
+                    .cloned()
+                    .context("Verify a fresh email code before changing your password.")?;
+                update_password(api, &session, password).await?;
+                auth.verified_change = None;
+                self.save(api, &mut auth, Some(session))
+                    .context("Password updated. Sign in again to save your session.")?;
+                Ok(OnlineReply::Notice("Password updated.".into()))
+            }
             OnlineAction::Logout => {
                 let old = auth.session.clone();
                 auth.recovery = None;
+                auth.verified_change = None;
                 self.save(api, &mut auth, None)?;
                 if let Some(session) = old {
                     let _ = api.sign_out(&session).await;
@@ -442,11 +499,35 @@ fn address(email: &str) -> Result<&str> {
 }
 
 fn new_password(password: &str) -> Result<&str> {
+    ensure!(password.len() <= 72, "Use a password up to 72 bytes long.");
     ensure!(
-        (8..=72).contains(&password.len()),
-        "Use a password between 8 and 72 bytes long."
+        meets_password_requirements(password),
+        "{NEW_PASSWORD_REQUIREMENTS}"
     );
     Ok(password)
+}
+
+async fn password_session(api: &Api, email: &str, password: &str) -> Result<Session> {
+    let response = api
+        .auth(
+            Method::POST,
+            "token?grant_type=password",
+            json!({ "email": email, "password": password }),
+            None,
+        )
+        .await?;
+    json_body::<Session>(response).await?.validate()
+}
+
+async fn update_password(api: &Api, session: &Session, password: &str) -> Result<()> {
+    api.auth(
+        Method::PUT,
+        "user",
+        json!({ "password": password }),
+        Some(session),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn verify(api: &Api, email: &str, code: &str, kind: &str) -> Result<Session> {
@@ -455,16 +536,27 @@ async fn verify(api: &Api, email: &str, code: &str, kind: &str) -> Result<Sessio
         (6..=10).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_digit()),
         "Enter the code from your email."
     );
-    api.auth(
-        Method::POST,
-        "verify",
-        json!({ "email": address(email)?, "token": code, "type": kind }),
-        None,
-    )
-    .await?
-    .json::<Session>()
-    .await?
-    .validate()
+    let response = api
+        .auth(
+            Method::POST,
+            "verify",
+            json!({ "email": address(email)?, "token": code, "type": kind }),
+            None,
+        )
+        .await
+        .map_err(|error| {
+            if error
+                .downcast_ref::<ApiError>()
+                .is_some_and(|error| error.code == "otp_expired")
+            {
+                anyhow::anyhow!(
+                    "That code is invalid or expired. Use the latest code or request a new one."
+                )
+            } else {
+                error
+            }
+        })?;
+    json_body::<Session>(response).await?.validate()
 }
 
 fn decode_invite(value: &str, local: Uuid) -> Result<Invite> {

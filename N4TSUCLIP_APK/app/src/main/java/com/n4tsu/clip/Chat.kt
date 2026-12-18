@@ -5,26 +5,33 @@ import android.graphics.BitmapFactory
 import android.text.format.DateUtils
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -40,6 +47,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
@@ -57,10 +66,17 @@ internal fun ChatList(devices: List<JSONObject>, openDevices: () -> Unit, openCh
     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         items(devices, key = { it.getString("id") }) { device ->
             OutlinedButton({ openChat(device.getString("id")) }, Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
-                Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
                     Text(device.getString("name"), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(device.optionalString("preview") ?: "No messages", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     device.optionalString("status")?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
+                }
+                if (device.optBoolean("unread")) {
+                    Spacer(Modifier.width(8.dp))
+                    Surface(
+                        Modifier.size(8.dp).semantics { contentDescription = "Unread activity" },
+                        shape = CircleShape, color = MaterialTheme.colorScheme.primary,
+                    ) {}
                 }
             }
         }
@@ -84,6 +100,7 @@ internal fun ChatPane(
     seen: suspend (JSONArray) -> Unit,
     react: (Long, String) -> Unit,
     cancel: (Long) -> Unit,
+    unsend: (Long, Boolean) -> Unit,
     retry: () -> Unit,
 ) {
     var input by rememberSaveable(device.getString("id")) { mutableStateOf("") }
@@ -119,7 +136,7 @@ internal fun ChatPane(
             verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 4.dp),
         ) {
             items(displayed, key = { it.getLong("row") }) { message ->
-                Message(message, reactions, atlas, busy, device.optBoolean("cloud_route"), download, copy, react, cancel)
+                Message(message, reactions, atlas, busy, device.optBoolean("cloud_route"), download, copy, react, cancel, unsend)
             }
         }
         Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
@@ -159,6 +176,7 @@ private fun Message(
     copy: (Long) -> Unit,
     react: (Long, String) -> Unit,
     cancel: (Long) -> Unit,
+    unsend: (Long, Boolean) -> Unit,
 ) {
     val row = message.getLong("row")
     val outgoing = message.getBoolean("outgoing")
@@ -169,6 +187,7 @@ private fun Message(
     val mine = message.optionalString("mine")
     val theirs = message.optionalString("theirs")
     var picker by remember { mutableStateOf(false) }
+    var actions by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (outgoing) Alignment.End else Alignment.Start) {
         Surface(
             Modifier.widthIn(max = 430.dp), shape = RoundedCornerShape(16.dp),
@@ -195,6 +214,23 @@ private fun Message(
                         else OutlinedButton({ copy(row) }, enabled = !busy) { Text("Copy") }
                         if (state in listOf("Saved", "Delivered", "Seen")) {
                             OutlinedButton({ picker = true }, enabled = !busy) { Text("React") }
+                        }
+                    }
+                    Box {
+                        TextButton({ actions = true }, enabled = !busy) { Text("More") }
+                        DropdownMenu(expanded = actions, onDismissRequest = { actions = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Unsent for me") },
+                                onClick = { actions = false; unsend(row, false) },
+                                enabled = !busy,
+                            )
+                            if (outgoing) {
+                                DropdownMenuItem(
+                                    text = { Text("Unsent for all") },
+                                    onClick = { actions = false; unsend(row, true) },
+                                    enabled = !busy,
+                                )
+                            }
                         }
                     }
                 }

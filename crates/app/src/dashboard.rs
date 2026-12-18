@@ -23,6 +23,33 @@ pub enum Metric {
     Queued,
 }
 
+pub fn overview_columns(ui: &mut Ui, activity: impl FnOnce(&mut Ui)) -> Ui {
+    let region = ui.available_rect_before_wrap();
+    let side_width = (region.width() * 0.27).clamp(225.0, 279.0);
+    let side_rect = Rect::from_min_max(pos2(region.right() - side_width, region.top()), region.max);
+    let main_rect = Rect::from_min_max(region.min, pos2(side_rect.left() - 18.0, region.bottom()));
+    let mut main = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(main_rect)
+            .id_salt("overview_main"),
+    );
+    theme::vertical_scroll()
+        .max_height(main_rect.height())
+        .auto_shrink([false, false])
+        .show(&mut main, |ui| {
+            ui.set_min_width(ui.available_width());
+            activity(ui);
+        });
+    let mut side = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(side_rect)
+            .id_salt("overview_side"),
+    );
+    side.set_clip_rect(side.clip_rect().intersect(side_rect));
+    ui.advance_cursor_after_rect(region);
+    side
+}
+
 pub fn metrics(ui: &mut Ui, stats: Stats, peers: usize) -> Option<Metric> {
     let cards = [
         (Metric::Clips, "Clipboard items", stats.clips, Icon::Clip),
@@ -373,6 +400,9 @@ pub fn network_map(ui: &mut Ui, status: &LanStatus, reachable: usize) {
             if active { INK } else { QUIET },
         );
     }
+}
+
+pub fn network_reachability(ui: &mut Ui, reachable: usize) {
     let reachable_label = match reachable {
         0 => "No paired devices reachable".into(),
         1 => "1 paired device reachable".into(),
@@ -393,4 +423,53 @@ pub fn lockup(ui: &mut Ui, status: &str) {
         theme::draw_icon(ui.painter(), rect.center(), 13.0, Icon::Lock, ACCENT);
         ui.add(egui::Label::new(theme::text(status, 11.5, MUTED)).wrap());
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_scroll_moves_only_the_center_column() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1060.0, 600.0));
+        let render = |events| {
+            let mut activity = Rect::NOTHING;
+            let mut network = Rect::NOTHING;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut side = overview_columns(ui, |ui| {
+                        activity = ui.label("Transfer activity").rect;
+                        ui.add_space(1200.0);
+                    });
+                    network = side.label("Local network").rect;
+                },
+            );
+            (activity, network)
+        };
+        let wheel = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -240.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let before = render(Vec::new());
+        render(wheel(before.1.center()));
+        assert_eq!(render(Vec::new()), before);
+        render(wheel(before.0.center()));
+        let (activity, network) = render(Vec::new());
+        assert!(activity.top() < before.0.top());
+        assert_eq!(network, before.1);
+    }
 }

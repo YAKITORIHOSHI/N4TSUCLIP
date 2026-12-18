@@ -50,6 +50,18 @@ pub fn install(ctx: &egui::Context) {
     style.spacing.item_spacing = vec2(8.0, 7.0);
     style.spacing.button_padding = vec2(12.0, 7.0);
     style.spacing.interact_size = vec2(32.0, 30.0);
+    // Combo boxes also create their own scroll areas.
+    style.spacing.scroll = egui::style::ScrollStyle {
+        bar_width: 0.0,
+        bar_inner_margin: 0.0,
+        floating_width: 0.0,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 0.0,
+        active_handle_opacity: 0.0,
+        interact_handle_opacity: 0.0,
+        ..egui::style::ScrollStyle::floating()
+    };
+    style.spacing.scroll.fade.strength = 0.0;
     style.visuals = egui::Visuals::dark();
     style.visuals.override_text_color = Some(INK);
     style.visuals.window_fill = PANEL;
@@ -101,19 +113,31 @@ pub fn title(ui: &mut Ui, value: &str) {
 }
 
 pub fn button(label: &str) -> egui::Button<'static> {
-    egui::Button::new(strong(label, 13.0, INK))
-        .corner_radius(7)
-        .frame(true)
+    action_button(label, false)
 }
 
 pub fn action(ui: &mut Ui, label: &str, primary: bool) -> Response {
-    let mut button = button(label);
+    ui.add(action_button(label, primary))
+}
+
+pub fn action_button(label: &str, primary: bool) -> egui::Button<'static> {
+    action_button_text(strong(label, 13.0, INK), primary)
+}
+
+pub fn action_button_text(label: RichText, primary: bool) -> egui::Button<'static> {
+    let button = egui::Button::new(label).corner_radius(7).frame(true);
     if primary {
-        button = button
+        button
             .fill(ACCENT)
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 132, 239)));
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 132, 239)))
+    } else {
+        button
     }
-    ui.add(button)
+}
+
+pub fn vertical_scroll() -> egui::ScrollArea {
+    egui::ScrollArea::vertical()
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
 }
 
 pub fn title_bar(ui: &mut Ui) {
@@ -317,6 +341,7 @@ pub enum Icon {
     Minimize,
     Maximize,
     Restore,
+    Person,
     Power,
     Lock,
     Search,
@@ -533,6 +558,20 @@ pub fn draw_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: 
                 (20.0, 4.0),
                 (20.0, 15.0),
                 (17.0, 15.0),
+            ]);
+        }
+        Icon::Person => {
+            circle(12.0, 7.5, 4.0);
+            path(&[
+                (4.0, 21.0),
+                (4.5, 18.0),
+                (6.0, 16.0),
+                (8.5, 14.8),
+                (12.0, 14.4),
+                (15.5, 14.8),
+                (18.0, 16.0),
+                (19.5, 18.0),
+                (20.0, 21.0),
             ]);
         }
         Icon::Power => {

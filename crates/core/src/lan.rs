@@ -511,17 +511,25 @@ impl Inner {
                 from,
                 port,
                 updates,
+                removals,
             } => {
                 let peer = self.store.authenticate(from, &channel.remote_key)?;
                 self.peer_success(&peer, source, Some(port))?;
-                let reply = if let Some(updates) = updates {
-                    if !updates.is_empty() && self.store.receive_updates(&peer, &updates)? {
-                        let _ = self.events.send(Event::ConversationChanged);
-                    }
+                let mut changed = false;
+                if let Some(updates) = updates.as_deref().filter(|updates| !updates.is_empty()) {
+                    changed |= self.store.receive_updates(&peer, updates)?;
+                }
+                let reply = if !removals.is_empty() {
+                    changed |= self.store.receive_removals(&peer, &removals)?;
+                    Reply::UpdatedWithRemovals
+                } else if updates.is_some() {
                     Reply::Updated
                 } else {
                     Reply::Ready
                 };
+                if changed {
+                    let _ = self.events.send(Event::ConversationChanged);
+                }
                 channel.send_control(&reply).await
             }
             Request::Transfer { from, port, header } => {
@@ -788,18 +796,30 @@ impl Inner {
                     checks.spawn(async move {
                         let result = timeout(HANDSHAKE_TIME * 2, async {
                             let (address, mut channel) = inner.dial_peer(&peer, false).await?;
-                            let updates = inner.store.pending_updates(&peer)?;
+                            let mut updates = inner.store.pending_updates(&peer)?;
+                            let removals = inner.store.pending_removals(&peer)?;
+                            if !removals.is_empty() {
+                                // Leave space in the LAN control frame for message removals.
+                                updates.truncate(16);
+                            }
                             channel
                                 .send_control(&Request::Ping {
                                     from: inner.id,
                                     port: inner.port,
                                     updates: Some(updates.clone()),
+                                    removals: removals.clone(),
                                 })
                                 .await?;
-                            match checked_reply(channel.read_control().await?)? {
-                                Reply::Updated => {
+                            let reply = checked_reply(channel.read_control().await?)?;
+                            match reply {
+                                Reply::Updated | Reply::UpdatedWithRemovals => {
                                     if !updates.is_empty() {
                                         inner.store.acknowledge_updates(&peer, &updates)?;
+                                    }
+                                    if matches!(reply, Reply::UpdatedWithRemovals)
+                                        && !removals.is_empty()
+                                    {
+                                        inner.store.acknowledge_removals(&peer, &removals)?;
                                     }
                                 }
                                 Reply::Ready => {}

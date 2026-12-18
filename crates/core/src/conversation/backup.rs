@@ -34,8 +34,9 @@ pub(crate) fn snapshot(db: &Connection, peer: &Peer) -> Result<Vec<Entry>> {
     let mut statement = db.prepare(
         "SELECT a.row, a.id, a.message_group, a.direction, a.state, coalesce(s.dispatched, 0),
              coalesce(s.seen, 0), s.my_reaction, s.peer_reaction
-         FROM activity a LEFT JOIN conversation_status s ON s.message_row=a.row
-         WHERE a.conversation_id=?1 ORDER BY coalesce(a.message_group, a.id), a.direction, a.id, a.row",
+         FROM visible_activity a LEFT JOIN conversation_status s ON s.message_row=a.row
+         WHERE a.conversation_id=?1
+         ORDER BY coalesce(a.message_group, a.id), a.direction, a.id, a.row",
     )?;
     let mut rows = statement.query([id])?;
     let mut entries = Vec::new();

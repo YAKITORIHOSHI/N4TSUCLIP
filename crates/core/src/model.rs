@@ -328,6 +328,7 @@ pub struct ConversationSummary {
     pub at: i64,
     pub state: TransferState,
     pub unread: bool,
+    pub unread_reaction: bool,
 }
 
 pub enum ConversationContent {
