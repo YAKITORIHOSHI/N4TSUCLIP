@@ -8,6 +8,9 @@ permissions:
 
 jobs:
   desktop:
+    env:
+      N4TSUCLIP_SUPABASE_URL: ${{ vars.N4TSUCLIP_SUPABASE_URL }}
+      N4TSUCLIP_SUPABASE_PUBLISHABLE_KEY: ${{ vars.N4TSUCLIP_SUPABASE_PUBLISHABLE_KEY }}
     strategy:
       fail-fast: false
       matrix:

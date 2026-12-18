@@ -15,10 +15,10 @@ const APP_ICON: &[u8] = include_bytes!("../assets/n4tsuclip.png");
 pub enum DesktopEvent {
     Feedback(String, bool),
     Lan(n4tsuclip_core::Event),
+    Online(Result<n4tsuclip_core::OnlineReply>),
     DraftImage {
-        peer: Option<uuid::Uuid>,
-        file: n4tsuclip_core::Item,
-        texture: egui::TextureHandle,
+        peer: uuid::Uuid,
+        image: Option<(n4tsuclip_core::Item, egui::TextureHandle)>,
     },
     DraftFile {
         peer: uuid::Uuid,
@@ -26,6 +26,11 @@ pub enum DesktopEvent {
         texture: Option<egui::TextureHandle>,
     },
     Thumbnail(i64, Option<egui::TextureHandle>),
+    BackupFinished(Result<Option<std::path::PathBuf>>),
+    TextPreview {
+        row: i64,
+        result: Result<String>,
+    },
     #[cfg(target_os = "windows")]
     NetworkProfiles(String),
     Open,

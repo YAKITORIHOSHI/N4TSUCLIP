@@ -11,16 +11,19 @@ blake3 = "1.8"
 clipboard-rs = { version = "0.3.6", features = ["wayland"] }
 directories = "6.0"
 eframe = { version = "0.34.3", default-features = false, features = ["accesskit", "default_fonts"] }
+egui_commonmark = { version = "0.23.0", default-features = false }
 getrandom = "0.4"
 hostname = "0.4"
 image.workspace = true
 machine-uid = "0.6"
 n4tsuclip-core = { path = "../core" }
+pulldown-cmark = { version = "0.13", default-features = false }
 rfd = "0.15.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.27"
 time = "0.3"
+unicode-segmentation = "1.14"
 uuid.workspace = true
 zeroize = "1.8"
 

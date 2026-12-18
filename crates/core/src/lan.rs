@@ -23,6 +23,7 @@ use crate::{
     discovery::{Discovery, Interface, NearbyDevice},
     endpoint::{MAX_ADDRESSES, canonical_address},
     model::now,
+    online::{Online, OnlineAction, OnlineReply, OnlineStatus},
     parse_endpoint,
     store::{Outgoing, RETAIN_CHECKS},
     wire::{CHUNK_SIZE, Channel, Header, Reply, Request},
@@ -105,6 +106,7 @@ struct Inner {
 pub struct Lan {
     runtime: Runtime,
     inner: Arc<Inner>,
+    online: Arc<Online>,
     mdns: Option<ServiceDaemon>,
     udp: Option<Arc<UdpSocket>>,
     scanning: Arc<Semaphore>,
@@ -127,17 +129,34 @@ impl Lan {
         let socket = StdListener::bind((Ipv4Addr::UNSPECIFIED, port))
             .with_context(|| format!("Could not open LAN TCP port {port}"))?;
         socket.set_nonblocking(true)?;
-        let port = socket.local_addr()?.port();
+        Self::start_agent(store, Some(socket), discover)
+    }
+
+    pub fn start_online_only(store: Arc<Store>) -> Result<Self> {
+        Self::start_agent(store, None, false)
+    }
+
+    fn start_agent(store: Arc<Store>, socket: Option<StdListener>, discover: bool) -> Result<Self> {
+        let port = socket
+            .as_ref()
+            .map(StdListener::local_addr)
+            .transpose()?
+            .map_or(0, |address| address.port());
         let runtime = Builder::new_multi_thread()
             .worker_threads(3)
             .enable_all()
             .build()?;
         let enter = runtime.enter();
-        let listener = TcpListener::from_std(socket)?;
-        let ipv6_listener = listen_ipv6(port).and_then(TcpListener::from_std).ok();
+        let listener = socket.map(TcpListener::from_std).transpose()?;
+        let ipv6_listener = if listener.is_some() {
+            listen_ipv6(port).and_then(TcpListener::from_std).ok()
+        } else {
+            None
+        };
         let id = store.device()?.id;
         let discovery = Arc::new(Discovery::new(id));
         let (events, _) = broadcast::channel(128);
+        let online = Arc::new(Online::new(Arc::clone(&store), events.clone()));
         let checks = store.recent_checks()?;
         let inner = Arc::new(Inner {
             private_key: store.private_key()?,
@@ -156,13 +175,16 @@ impl Lan {
             wake: Notify::new(),
             conversation_wake: Notify::new(),
         });
-        runtime.spawn(Arc::clone(&inner).serve(listener));
-        if let Some(listener) = ipv6_listener {
+        if let Some(listener) = listener {
             runtime.spawn(Arc::clone(&inner).serve(listener));
+            if let Some(listener) = ipv6_listener {
+                runtime.spawn(Arc::clone(&inner).serve(listener));
+            }
+            runtime.spawn(Arc::clone(&inner).run_outbox());
+            runtime.spawn(Arc::clone(&inner).run_heartbeats());
         }
-        runtime.spawn(Arc::clone(&inner).run_outbox());
-        runtime.spawn(Arc::clone(&inner).run_heartbeats());
         runtime.spawn(Arc::clone(&inner).run_archives());
+        runtime.spawn(Arc::clone(&online).run());
 
         let mut mdns = None;
         let mut udp = None;
@@ -206,6 +228,7 @@ impl Lan {
         Ok(Self {
             runtime,
             inner,
+            online,
             mdns,
             udp,
             scanning: Arc::new(Semaphore::new(1)),
@@ -260,6 +283,24 @@ impl Lan {
         self.inner.wake.notify_one();
     }
 
+    pub fn online_status(&self) -> OnlineStatus {
+        self.online.status()
+    }
+
+    pub fn online_action(
+        &self,
+        action: OnlineAction,
+        result: impl FnOnce(Result<OnlineReply>) + Send + 'static,
+    ) {
+        let online = Arc::clone(&self.online);
+        self.runtime
+            .spawn(async move { result(online.perform(action).await) });
+    }
+
+    pub fn online_action_blocking(&self, action: OnlineAction) -> Result<OnlineReply> {
+        self.runtime.block_on(self.online.perform(action))
+    }
+
     pub fn wake_conversations(&self) {
         self.inner.conversation_wake.notify_one();
     }
@@ -285,6 +326,10 @@ impl Lan {
         expected: Option<Uuid>,
         endpoint: Option<Endpoint>,
     ) -> Result<()> {
+        ensure!(
+            self.inner.port != 0,
+            "Enable local network access to pair by LAN."
+        );
         let permit = Arc::clone(&self.inner.pairing)
             .try_acquire_owned()
             .context("Too many pairing requests are in progress")?;
@@ -738,7 +783,7 @@ impl Inner {
             };
             for batch in peers.chunks(6) {
                 let mut checks = JoinSet::new();
-                for peer in batch.iter().cloned() {
+                for peer in batch.iter().filter(|peer| !peer.is_online_peer()).cloned() {
                     let inner = Arc::clone(&self);
                     checks.spawn(async move {
                         let result = timeout(HANDSHAKE_TIME * 2, async {
@@ -842,7 +887,11 @@ impl Inner {
     }
 
     async fn deliver(&self, delivery: &Outgoing) -> Result<()> {
-        let Some(peer) = self.store.peer(delivery.peer)? else {
+        let Some(peer) = self
+            .store
+            .peer(delivery.peer)?
+            .filter(|peer| !peer.is_online_peer())
+        else {
             return Ok(());
         };
         let (address, mut channel) = self.dial_peer(&peer, true).await?;

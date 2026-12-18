@@ -1,18 +1,18 @@
 # N4TSUCLIP
 
-N4TSUCLIP syncs clipboards, private conversations, and files between desktop and Android devices on a LAN or VPN.
+N4TSUCLIP syncs clipboards, private conversations, and files between desktop and Android devices over LAN, VPN, or an encrypted Online relay.
 
 ## Run
 
 Get the installer and portable executables from [GitHub Releases](https://github.com/YAKITORIHOSHI/N4TSUCLIP/releases). The paths below refer to copies kept in the local `LAUNCHER` folder.
 
-On Windows 10 or 11 x64, run `N4TSUCLIP-Setup-0.1.7-x64.msi`. On Windows 11 ARM64, run `N4TSUCLIP-Setup-0.1.7-arm64.msi`. Select **Install**, then open **N4TSUCLIP** from Start. The installer sets up the app for the current user. `WINDOWS.exe` and `WINDOWS_ARM64.exe` are the portable alternatives for the respective architectures. The Windows app renders through Direct3D 12 or Vulkan and can use software adapters exposed by those runtimes.
+On Windows 10 or 11 x64, run `N4TSUCLIP-Setup-0.1.8-x64.msi`. On Windows 11 ARM64, run `N4TSUCLIP-Setup-0.1.8-arm64.msi`. Select **Install**, then open **N4TSUCLIP** from Start. The installer sets up the app for the current user. `WINDOWS.exe` and `WINDOWS_ARM64.exe` are the portable alternatives for the respective architectures. The Windows app renders through Direct3D 12 or Vulkan and can use software adapters exposed by those runtimes.
 
 Windows builds are currently unsigned. SmartScreen may show an unknown-publisher or reputation warning. The release includes `SHA256SUMS` for checking downloaded files with `Get-FileHash`. [Microsoft’s SmartScreen guidance](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
 
 Use `UBUNTU` on x64 for Linux Mint, Fedora, or Ubuntu 24.04 and 26.04 LTS. Use `UBUNTU_ARM64` on Ubuntu 24.04 LTS ARM64. Mark the downloaded file executable with `chmod +x` before launching it. The x64 release uses a glibc 2.35 baseline and the ARM64 release uses 2.39. Both use the system's desktop OpenGL libraries. The first launch registers the app in the desktop application menu. Keep the executable at its launch location or run it again after moving it.
 
-On Android 7.0 or later, download `N4TSUCLIP-Android-0.1.7.apk` from the release and open it on your device. If Android 17 requests local network access, choose **Allow local network**. Open **Devices** and enter your desktop’s address and port. Compare the pairing code on both devices. Clipboard sync reads new copies while the Android app has focus. [Android source and build instructions](N4TSUCLIP_APK/README.md)
+On Android 7.0 or later, download `N4TSUCLIP-Android-0.1.8.apk` from the release and open it on your device. Install it over an existing release to keep your profile and conversations. Open **Devices** to choose **LAN** or **Online**. On Android 17, use **Allow local network** before pairing over LAN. Clipboard sync reads new copies while the Android app has focus. [Android source and build instructions](N4TSUCLIP_APK/README.md)
 
 To build from source, install Rust 1.92 or newer, Perl, and a native C toolchain for the bundled SQLCipher and OpenSSL build. Use the Visual Studio C++ Build Tools and a native Perl on Windows, the Xcode Command Line Tools on macOS, or a C compiler and a desktop OpenGL stack on Linux.
 
@@ -31,9 +31,9 @@ bash packaging/windows/build-msi.sh arm64
 
 ## Connect two devices
 
-1. Launch N4TSUCLIP on both devices. Click **Pair device** and select the nearby device. You can also enter its IP address, its hostname, or a device ID that discovery has already found. Use `IP:port`, `[IPv6]:port`, or `hostname:port` for a custom port.
-2. Compare the full code shown on both screens. Click **Codes match** on both devices.
-3. Open **Conversations** and select the paired device. Type a message, choose **Attach file**, or copy a bitmap to add its preview to the draft. Select **Send** when the draft is ready. Click an image to enlarge it, or right-click it to download or copy it. The **React** button opens the full-color emoji picker and **+** opens more choices.
+1. Launch N4TSUCLIP on both devices. On desktop, open **Pair device**. On Android, open **Devices**.
+2. Choose **LAN** for a nearby or VPN-reachable device. Select the device or enter its address, then compare the full code and confirm on both devices. Choose **Online** for a device on another network. Sign in or create an account, then exchange Online invites privately and add each other’s device. [Online setup](docs/online.md)
+3. Open **Conversations** and select the paired device. Type a message, choose **Attach file**, or paste a copied image into the composer. Text and attachments from the same send share a message bubble on updated desktops. Select **Send** or press **Alt+Enter**. Press **Enter** for a new line. Chats render Markdown, and selecting a Markdown or plain-text attachment opens a preview. Select **⋮** next to a message for its timestamp, delivery status, reactions, and available actions.
 4. For automatic sync, turn on **Clipboard sync** and enable **Send my new copies** for the relevant device under **Devices**. On the receiving device, enable sync and select **Apply received copies** if you want incoming clips to replace its system clipboard. To reuse a previously shared clip, open **Clipboard history**, select its source device, and copy the item.
 5. Enable **Start at login** in **Settings** for the per-user background agent. On desktops with a system tray, closing the window can leave the agent running. Reopen it from the tray or launch the app again.
 
@@ -41,9 +41,9 @@ On Windows, notifications show the N4TSUCLIP icon. Click the notification or **O
 
 On Windows and Linux, use the N4TSUCLIP title bar to minimize, maximize, restore, or close the window. Drag the title bar to move it, double-click it to maximize or restore it, or drag a window edge to resize. The Close button follows the **Close to tray** setting.
 
-TCP uses port **47473** by default on IPv4 and, when available, IPv6. Local discovery uses IPv4 mDNS and UDP. A durable SQLite outbox retries queued items after a peer becomes reachable.
+TCP uses port **47473** by default on IPv4 and, when available, IPv6. Local discovery uses IPv4 mDNS and UDP. The SQLite outbox retries queued items when the selected route becomes available.
 
-The **Pair a device** dialog lists this device's usable addresses and listening port. For Tailscale, enter the other device’s `100.x.x.x` address, Tailscale IPv6 address, or MagicDNS name. Use the other device’s routed private address with VPNs such as WireGuard or ZeroTier. [Tailscale addresses](https://tailscale.com/docs/reference/reserved-ip-addresses), [MagicDNS](https://tailscale.com/docs/features/magicdns)
+The **Pair a device** dialog lists this device's usable addresses and listening port. For Tailscale, enter the other device’s `100.x.x.x` or Tailscale IPv6 address. Use the other device’s routed private address with VPNs such as WireGuard or ZeroTier. [Tailscale addresses](https://tailscale.com/docs/reference/reserved-ip-addresses)
 
 In Conversations, **Sent** means the payload left your device and is awaiting acknowledgment. **Delivered** means the recipient’s app saved it. **Seen** means it appeared in their focused conversation. Both devices need 0.1.7 or later to exchange reactions and seen receipts.
 
@@ -57,9 +57,11 @@ Pausing **Automatic clipboard sync** pauses queued clipboard transfers. Turning 
 
 Saved peer addresses, connection checks, device keys, clipboard history, attachments, and the outbox live in a SQLCipher-encrypted cache. On first launch, existing profiles migrate to encrypted storage. N4TSUCLIP keeps the cache key in the system keychain when available. If a new profile needs a passphrase, choose one during setup and enter it when the app starts. Password-protected profiles use Argon2id to derive the cache key. [SQLCipher documentation](https://www.zetetic.net/sqlcipher/sqlcipher-api/), [Argon2 specification](https://www.rfc-editor.org/rfc/rfc9106)
 
-Both devices write the same encrypted `.json` file under `conversations/` in their respective app data directories after delivery completes. **Copy archive path** in Conversations gives the local path. The archive contains messages and attachment names, sizes, and checksums. Attachment contents live in each device's encrypted cache and can be saved from the conversation. Queued items enter the shared archive after delivery. [AES-SIV specification](https://www.rfc-editor.org/rfc/rfc5297)
+Both devices write the same encrypted `.json` file under `conversations/` in their respective app data directories after delivery completes. It contains messages and attachment metadata. The attachment contents live in each device’s encrypted cache. [AES-SIV specification](https://www.rfc-editor.org/rfc/rfc5297)
 
-Clipboard transfers, conversation messages, attachments, and delivery acknowledgments travel inside Noise-encrypted sessions. Transfer authorization requires a paired public key. Discovery advertises the device name, installation ID, and network endpoint to the LAN. The system ID hint stays local.
+**Back up** in desktop Conversations opens the Documents folder in the folder picker and exports the selected chat into a new `BACKUP-…` folder. It contains readable, unencrypted `conversation.json`, images under `imgs/`, and other attachments under `files/`. The backup includes queued messages. The composer pauses while the export runs.
+
+LAN transfers travel inside Noise-encrypted sessions. Online devices encrypt messages, attachments, and clipboard payloads before uploading them. Both routes require the paired device key. Discovery advertises the device name, installation ID, and network endpoint to the LAN. The system ID hint stays local.
 
 Automatic clipboard sync starts paused. N4TSUCLIP skips Windows clipboard privacy flags, macOS concealed and transient pasteboard types, and the KDE password-manager hint. Clipboard data without a privacy marker follows the sync settings you choose. Messages are sent explicitly and received messages stay in history until you copy them.
 
@@ -75,4 +77,6 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-Use `cargo run --locked -- --data-dir /path/to/test-profile --port 47474` to run a second profile for local testing. The app package owns desktop integration. The core package owns discovery, pairing, transport, and SQLite. Supabase integration is deferred. [Implementation decisions](docs/decisions.md)
+Use `cargo run --locked -- --data-dir /path/to/test-profile --port 47474` to run a second profile for local testing. The app package owns desktop integration. The core package owns discovery, pairing, transport, and SQLite. [Implementation decisions](docs/decisions.md)
+
+The desktop picker uses an atlas generated from [Noto Color Emoji 2.051](https://github.com/googlefonts/noto-emoji/tree/v2.051) and [Unicode Emoji 17.0 test data](https://www.unicode.org/Public/17.0.0/emoji/emoji-test.txt). To regenerate it, run `python3 scripts/make-emoji-atlas.py /path/to/NotoColorEmoji.ttf /path/to/emoji-test.txt` with Pillow built with RAQM.

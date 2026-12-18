@@ -2,7 +2,9 @@
 
 Open this directory in Android Studio or build from a Bash shell. The app supports Android 7.0 and newer and includes ARM64, ARMv7, and x86-64 libraries. It uses the same pairing, message delivery, and encrypted storage as the desktop app. Android Keystore protects the cache key.
 
-In **Devices**, enter the other device’s IP address or hostname and compare pairing codes on both screens. Android 17 requires local network permission. **Chats** supports text, attachments, images, and reactions. **Clipboard** lets you copy saved items from a paired device by choosing that device as the source. Enable clipboard sync and set which peers receive your copies or can update your clipboard. Automatic clipboard access requires app focus.
+Open **Devices** and choose **LAN** for a device on the same network or VPN. Enter its IP address or hostname and compare pairing codes on both screens. Android 17 requires local network permission for this route. Choose **Online** to connect across networks. Sign in or create an account, then exchange private invites and add each other’s device. [Online setup](../docs/online.md)
+
+**Chats** supports text, attachments, images, and reactions. **Clipboard** lets you copy saved items from a paired device by choosing that device as the source. Enable clipboard sync and set which peers receive your copies or can update your clipboard. Automatic clipboard access requires app focus.
 
 ## Build
 

@@ -19,6 +19,7 @@ use n4tsuclip_core::{
 use uuid::Uuid;
 
 mod conversations;
+mod online;
 
 use crate::{
     Options,
@@ -123,6 +124,11 @@ enum Dialog {
         name: String,
         texture: TextureHandle,
     },
+    AttachmentText {
+        row: i64,
+        name: String,
+        text: Option<Result<String, String>>,
+    },
     FontLicense,
     Remove(Peer),
     Clear,
@@ -184,6 +190,7 @@ pub struct App {
     message: String,
     recipient: Option<Uuid>,
     conversations: conversations::Conversations,
+    online: online::OnlinePanel,
     pair_address: String,
     pair_started: Option<Instant>,
     test_address: String,
@@ -199,6 +206,7 @@ pub struct App {
 impl App {
     pub fn new(ctx: &egui::Context, store: Arc<Store>, lan: Lan, options: Options) -> Result<Self> {
         theme::install(ctx);
+        ctx.add_texture_loader(Arc::new(conversations::emoji::Loader::default()));
         let view = View::load(&store, &lan)?;
         let (ui_events, changed) = mpsc::channel();
         let clipboard = ClipboardAgent::start(
@@ -261,6 +269,7 @@ impl App {
             message: String::new(),
             recipient: None,
             conversations: conversations::Conversations::default(),
+            online: online::OnlinePanel::default(),
             pair_address: String::new(),
             pair_started: None,
             test_address: String::new(),
@@ -354,7 +363,6 @@ impl App {
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         self.window_state = WindowState::InTray;
-        self.clipboard.watch_images(false);
         // A minimized Windows viewport skips GPU presentation while hidden.
         #[cfg(target_os = "windows")]
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -383,33 +391,38 @@ impl App {
                     return;
                 }
                 DesktopEvent::Lan(event) => self.handle_lan_event(event),
-                DesktopEvent::DraftImage {
-                    peer,
-                    file,
-                    texture,
-                } => {
-                    let peer = peer.or_else(|| {
-                        if self.page == Page::Conversations
-                            && self.window_state == WindowState::Open
-                        {
-                            self.conversations.selected
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(peer) = peer {
-                        self.conversations.stage(peer, file, Some(texture), true);
-                    }
+                DesktopEvent::Online(result) => self.finish_online(result),
+                DesktopEvent::DraftImage { peer, image } => {
+                    self.conversations.finish_paste(peer, image);
                 }
                 DesktopEvent::DraftFile {
                     peer,
                     file,
                     texture,
                 } => {
-                    self.conversations.stage(peer, file, texture, false);
+                    self.conversations.stage_file(peer, file, texture);
                 }
                 DesktopEvent::Thumbnail(row, texture) => {
                     self.conversations.finish_thumbnail(row, texture);
+                }
+                DesktopEvent::BackupFinished(result) => {
+                    self.conversations.backing_up = false;
+                    match result {
+                        Ok(Some(path)) => {
+                            self.toast(format!("Backup saved to {}", path.display()), false)
+                        }
+                        Ok(None) => {}
+                        Err(error) => self.toast(format!("{error:#}"), true),
+                    }
+                }
+                DesktopEvent::TextPreview { row, result } => {
+                    if let Some(Dialog::AttachmentText {
+                        row: opening, text, ..
+                    }) = &mut self.dialog
+                        && *opening == row
+                    {
+                        *text = Some(result.map_err(|error| format!("{error:#}")));
+                    }
                 }
                 #[cfg(target_os = "windows")]
                 DesktopEvent::NetworkProfiles(value) => self.network_profiles = value,
@@ -421,6 +434,7 @@ impl App {
         match event {
             Event::PairRequested => {
                 if self.dialog.is_none() {
+                    self.online.selected = false;
                     self.dialog = Some(Dialog::Pair);
                 }
             }
@@ -544,6 +558,9 @@ impl App {
                 )
                 .clicked()
                 {
+                    if awaiting {
+                        self.online.selected = false;
+                    }
                     self.dialog = Some(Dialog::Pair);
                 }
                 ui.add_space(7.0);
@@ -625,7 +642,7 @@ impl App {
             }
         }
         main.add_space(8.0);
-        self.composer(&mut main);
+        main.add_enabled_ui(!self.conversations.backing_up, |ui| self.composer(ui));
         self.network_panel(&mut side);
         ui.advance_cursor_after_rect(Rect::from_min_max(
             region.min,
@@ -1140,7 +1157,7 @@ impl App {
                 ui,
                 Icon::Devices,
                 "No paired devices",
-                "Open N4TSUCLIP on another device and compare a pairing code.",
+                "Use Pair device to connect by LAN or exchange Online invites.",
             );
         }
         for peer in peers {
@@ -1164,9 +1181,14 @@ impl App {
     fn peer_card(&mut self, ui: &mut Ui, peer: &Peer) {
         let presence = self.lan.presence(peer.device.id);
         let reachable = presence.as_ref().is_some_and(|state| state.reachable);
-        let address = presence
-            .as_ref()
-            .map_or(peer.address, |state| state.address);
+        let route = if peer.is_online_peer() {
+            "Online relay".to_owned()
+        } else {
+            presence
+                .as_ref()
+                .map_or(peer.address, |state| state.address)
+                .to_string()
+        };
         theme::card(CARD, 13).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1174,7 +1196,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.label(theme::strong(&peer.device.name, 15.0, INK));
                     ui.label(theme::text(
-                        format!("{} · {address}", platform(&peer.device.platform)),
+                        format!("{} · {route}", platform(&peer.device.platform)),
                         12.0,
                         MUTED,
                     ));
@@ -1183,12 +1205,14 @@ impl App {
                     if theme::action(ui, "Remove", false).clicked() {
                         self.dialog = Some(Dialog::Remove(peer.clone()));
                     }
-                    ui.add_space(8.0);
-                    theme::status(
-                        ui,
-                        if reachable { "Reachable" } else { "Offline" },
-                        if reachable { GREEN } else { QUIET },
-                    );
+                    if !peer.is_online_peer() {
+                        ui.add_space(8.0);
+                        theme::status(
+                            ui,
+                            if reachable { "Reachable" } else { "Offline" },
+                            if reachable { GREEN } else { QUIET },
+                        );
+                    }
                 });
             });
             ui.add_space(3.0);
@@ -1483,6 +1507,31 @@ impl App {
     fn settings_page(&mut self, ui: &mut Ui) {
         theme::card(PANEL, 14).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                theme::title(ui, "Online account");
+                let status = self.lan.online_status();
+                if let Some(email) = &status.email {
+                    ui.label(theme::text(email, 13.0, MUTED));
+                }
+                if theme::action(
+                    ui,
+                    if status.account.is_some() {
+                        "Manage account"
+                    } else {
+                        "Sign in or create account"
+                    },
+                    false,
+                )
+                .clicked()
+                {
+                    self.online.selected = true;
+                    self.dialog = Some(Dialog::Pair);
+                }
+            });
+        });
+        ui.add_space(8.0);
+        theme::card(PANEL, 14).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             theme::title(ui, "This device");
             ui.horizontal(|ui| {
                 ui.add_sized(
@@ -1562,7 +1611,7 @@ impl App {
                 self.dialog = Some(Dialog::Clear);
             }
         });
-        if theme::action(ui, "Montserrat font license", false).clicked() {
+        if theme::action(ui, "Font and emoji licenses", false).clicked() {
             self.dialog = Some(Dialog::FontLicense);
         }
     }
@@ -1579,7 +1628,26 @@ impl App {
     }
 
     fn pair_dialog(&mut self, ui: &mut Ui) -> bool {
-        let close = dialog_heading(ui, "Pair a device");
+        let close = dialog_heading(ui, "Connect a device");
+        ui.horizontal(|ui| {
+            if ui
+                .add(theme::button("LAN").selected(!self.online.selected))
+                .clicked()
+            {
+                self.online.selected = false;
+            }
+            if ui
+                .add(theme::button("Online").selected(self.online.selected))
+                .clicked()
+            {
+                self.online.selected = true;
+            }
+        });
+        ui.separator();
+        if self.online.selected {
+            self.online_panel(ui);
+            return close;
+        }
         let requests = self.lan.pair_requests();
         if !requests.is_empty() {
             self.pair_started = None;
@@ -1636,7 +1704,7 @@ impl App {
         }
 
         ui.label(theme::text(
-            "Select the other device below or enter its IP address. For Tailscale, you can also enter its MagicDNS name.",
+            "Select a nearby device or enter its IP address. For Tailscale, use the other device’s VPN IP.",
             13.0,
             MUTED,
         ));
@@ -1656,11 +1724,7 @@ impl App {
         ui.horizontal(|ui| {
             let input = ui.add_sized(
                 [ui.available_width() - 100.0, 34.0],
-                theme::field(
-                    &mut self.pair_address,
-                    "IP address, hostname, or device ID",
-                )
-                .char_limit(260),
+                theme::field(&mut self.pair_address, "IP address or IP:port").char_limit(260),
             );
             let clicked = theme::action(ui, "Connect", true).clicked();
             if clicked
@@ -1677,7 +1741,7 @@ impl App {
                         self.pair_with(found.addresses.clone(), Some(id));
                     } else {
                         self.toast(
-                            "This device ID is absent from discovery. Try its IP address or hostname.",
+                            "This device ID is absent from discovery. Try its IP address.",
                             true,
                         );
                     }
@@ -1721,12 +1785,14 @@ impl App {
             Dialog::Pair => "pair",
             Dialog::Preview { .. } => "preview",
             Dialog::AttachmentImage { .. } => "attachment-image",
+            Dialog::AttachmentText { .. } => "attachment-text",
             Dialog::FontLicense => "font-license",
             Dialog::Remove(_) => "remove",
             Dialog::Clear => "clear",
         };
         let response = egui::Modal::new(egui::Id::new(id)).frame(theme::card(PANEL, 19)).show(ctx, |ui| {
-            ui.set_width(if matches!(id, "preview" | "attachment-image" | "font-license") { 550.0 } else { 455.0 });
+            let width: f32 = if matches!(id, "preview" | "attachment-image" | "attachment-text" | "font-license") { 550.0 } else { 455.0 };
+            ui.set_width(width.min(ctx.content_rect().width() - 52.0));
             match &mut dialog {
                 Dialog::Pair => self.pair_dialog(ui),
                 Dialog::Preview { entry, body } => {
@@ -1762,14 +1828,41 @@ impl App {
                     });
                     close
                 }
+                Dialog::AttachmentText { row, name, text } => {
+                    let close = dialog_heading(ui, "File preview");
+                    ui.add(egui::Label::new(theme::text(name.as_str(), 12.5, MUTED)).truncate());
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt(("file-preview", *row))
+                        .max_height((ctx.content_rect().height() - 194.0).clamp(120.0, 460.0))
+                        .show(ui, |ui| match text {
+                            Some(Ok(text)) if conversations::markdown::is_markdown(name) => {
+                                self.conversations.markdown.document(ui, *row, text);
+                            }
+                            Some(Ok(text)) => {
+                                ui.label(egui::RichText::new(text.as_str()).monospace().size(13.0));
+                            }
+                            Some(Err(error)) => { ui.label(theme::text(error.as_str(), 13.0, RED)); }
+                            None => { ui.spinner(); }
+                        });
+                    ui.add_space(6.0);
+                    if theme::action(ui, "Download", false).clicked() {
+                        self.save_attachment(ui.ctx(), *row, name);
+                    }
+                    close
+                }
                 Dialog::FontLicense => {
-                    let close = dialog_heading(ui, "Montserrat font license");
+                    let close = dialog_heading(ui, "Font and emoji licenses");
                     egui::ScrollArea::vertical().max_height(365.0).show(ui, |ui| {
-                        ui.label(theme::text(
-                            include_str!("../../../src/fonts/Montserrat/OFL.txt"),
-                            12.5,
-                            MUTED,
-                        ));
+                        for (name, license) in [
+                            ("Montserrat", include_str!("../../../src/fonts/Montserrat/OFL.txt")),
+                            ("Noto Emoji · © Google LLC", include_str!("../assets/NOTO-EMOJI-LICENSE.txt")),
+                            ("Unicode emoji data", include_str!("../../core/assets/UNICODE-LICENSE.txt")),
+                        ] {
+                            theme::title(ui, name);
+                            ui.label(theme::text(license, 12.5, MUTED));
+                            ui.add_space(8.0);
+                        }
                     });
                     close
                 }
@@ -1943,9 +2036,6 @@ impl eframe::App for App {
         theme::title_bar(ui);
         self.refresh();
         self.window(ui);
-        self.clipboard.watch_images(
-            self.page == Page::Conversations && self.conversations.selected.is_some(),
-        );
         let ctx = ui.ctx();
         self.show_dialog(ctx);
         if let Some((message, error, since)) = &self.toast

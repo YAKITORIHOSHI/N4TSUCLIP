@@ -360,9 +360,25 @@ fn paired_devices_resume_binary_transfers_and_write_the_same_encrypted_conversat
     let text = "Open the studio door at 10.92.37.51.";
     let file_name = "confidential.unknown-format";
     let data: Vec<u8> = (0..170_000).map(|index| (index % 251) as u8).collect();
-    sender.queue(receiver_id, &Item::text(Kind::Chat, text)?)?;
-    sender.queue(receiver_id, &Item::file(file_name, data.clone())?)?;
-    assert_eq!(sender.conversation(receiver_id, 20)?.len(), 2);
+    let mut png = std::io::Cursor::new(Vec::new());
+    DynamicImage::new_rgba8(3, 3).write_to(&mut png, ImageFormat::Png)?;
+    let png = png.into_inner();
+    sender.queue_items(
+        receiver_id,
+        &[
+            &Item::text(Kind::Chat, text)?,
+            &Item::file("clipboard.png", png.clone())?,
+            &Item::file(file_name, data.clone())?,
+        ],
+    )?;
+    let queued = sender.conversation(receiver_id, 1)?;
+    assert_eq!(queued.len(), 3);
+    let group = queued[0].message_group.context("Missing message group")?;
+    assert!(
+        queued
+            .iter()
+            .all(|entry| entry.message_group == Some(group))
+    );
     assert!(sender.conversation_archive(receiver_id)?.is_none());
     drop(first);
     drop(sender);
@@ -410,7 +426,14 @@ fn paired_devices_resume_binary_transfers_and_write_the_same_encrypted_conversat
     }
 
     let received = receiver.conversation(sender_id, 20)?;
-    assert_eq!(received.len(), 4);
+    assert_eq!(received.len(), 5);
+    assert_eq!(
+        received
+            .iter()
+            .filter(|entry| entry.message_group == Some(group))
+            .count(),
+        3
+    );
     let attachment = received.iter().find(|entry| {
         matches!(&entry.content, ConversationContent::File { name, size } if name == file_name && *size == data.len())
     }).context("Missing binary attachment")?;
@@ -421,8 +444,35 @@ fn paired_devices_resume_binary_transfers_and_write_the_same_encrypted_conversat
         .context("Missing empty attachment")?;
     assert_eq!(sender.item(empty.row)?.data(), b"");
 
+    let export = tempdir()?;
+    let folder = receiver.backup_conversation(sender_id, export.path())?;
+    let backup: serde_json::Value =
+        serde_json::from_slice(&fs::read(folder.join("conversation.json"))?)?;
+    let messages = backup["messages"]
+        .as_array()
+        .context("Missing backup messages")?;
+    assert_eq!(messages.len(), 5);
+    assert!(
+        messages
+            .iter()
+            .any(|entry| entry["text"] == text && entry["message_group"] == group.to_string())
+    );
+    for (name, prefix, bytes) in [("clipboard.png", "imgs/", png), (file_name, "files/", data)] {
+        let path = messages
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .and_then(|entry| entry["path"].as_str())
+            .context("Missing backup attachment")?;
+        assert!(path.starts_with(prefix));
+        assert_eq!(fs::read(folder.join(path))?, bytes);
+    }
+    assert_ne!(
+        folder,
+        receiver.backup_conversation(sender_id, export.path())?
+    );
+
     sender.clear_history()?;
-    assert_eq!(sender.conversation(receiver_id, 20)?.len(), 4);
+    assert_eq!(sender.conversation(receiver_id, 20)?.len(), 5);
     drop(second);
     drop(receiver);
     fs::remove_file(&receiver_archive)?;
@@ -432,7 +482,7 @@ fn paired_devices_resume_binary_transfers_and_write_the_same_encrypted_conversat
         fs::read(receiver_archive)? == encoded,
         "The recreated archive differs"
     );
-    assert_eq!(receiver.conversation(sender_id, 20)?.len(), 4);
+    assert_eq!(receiver.conversation(sender_id, 20)?.len(), 5);
     Ok(())
 }
 
@@ -458,14 +508,14 @@ fn seen_and_reactions_sync_after_a_receiver_restarts() -> Result<()> {
     assert!(receiver.mark_seen(&[received.row])?);
     assert!(!receiver.mark_seen(&[received.row])?);
     assert!(!receiver.conversation_summaries()?[0].unread);
-    receiver.react(received.row, "🎉")?;
+    receiver.react(received.row, "👩🏽‍💻")?;
     drop(receiver);
 
     let (receiver, second) = start(b.path(), "Receiver", receiver_port)?;
     second.wake_conversations();
     eventually(|| {
         let entry = sender.conversation(receiver_id, 1)?.remove(0);
-        Ok(entry.state == TransferState::Seen && entry.peer_reaction.as_deref() == Some("🎉"))
+        Ok(entry.state == TransferState::Seen && entry.peer_reaction.as_deref() == Some("👩🏽‍💻"))
     })?;
     sender.react(row, "👍")?;
     first.wake_conversations();
@@ -475,7 +525,7 @@ fn seen_and_reactions_sync_after_a_receiver_restarts() -> Result<()> {
             .as_deref()
             == Some("👍"))
     })?;
-    receiver.react(received.row, "🎉")?;
+    receiver.react(received.row, "👩🏽‍💻")?;
     second.wake_conversations();
     eventually(|| {
         Ok(sender.conversation(receiver_id, 1)?[0]

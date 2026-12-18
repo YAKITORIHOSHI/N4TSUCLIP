@@ -30,7 +30,7 @@ internal object Native {
         System.loadLibrary("n4tsuclip_android")
     }
 
-    external fun start(path: String, name: String, key: ByteArray): String
+    external fun start(path: String, name: String, key: ByteArray, lanAllowed: Boolean): String
     external fun request(command: String): String
     external fun thumbnail(row: Long): ByteArray
 }
@@ -69,11 +69,11 @@ internal class DeviceFiles(private val context: Context) {
     private val staged = File(context.cacheDir, "staging")
     private val shared = File(context.cacheDir, "clipboard")
 
-    suspend fun start() = withContext(Dispatchers.IO) {
+    suspend fun start(lanAllowed: Boolean) = withContext(Dispatchers.IO) {
         val profile = File(context.noBackupFilesDir, "profile")
         val key = cacheKey(context, File(profile, "n4tsuclip.sqlite3").length() > 0)
         try {
-            parseReply(Native.start(profile.absolutePath, "N4TSUCLIP Android", key))
+            parseReply(Native.start(profile.absolutePath, "N4TSUCLIP Android", key, lanAllowed))
         } finally {
             key.fill(0)
         }
@@ -161,6 +161,8 @@ internal class DeviceFiles(private val context: Context) {
     }
 
     fun copyAddress(address: String) = writeClip(ClipData.newPlainText("N4TSUCLIP address", address), false)
+
+    fun copyInvite(invite: String) = writeClip(ClipData.newPlainText("N4TSUCLIP invite", invite), true)
 
     private fun writeClip(clip: ClipData, sensitive: Boolean) {
         clip.description.extras = PersistableBundle().apply {

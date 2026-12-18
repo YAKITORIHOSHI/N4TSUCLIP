@@ -35,7 +35,7 @@ The Ubuntu GNOME session reported no Wayland clipboard data-control protocol. Th
 **Date** 2026-12-17  
 **Status** Accepted
 
-The current implementation delivers over LAN and routed private networks and retries with a durable outbox. Supabase accounts, online presence, and relay delivery are deferred pending the user’s Supabase setup.
+LAN pairing supports nearby devices and routed private networks. The [Online route](online.md) uses Supabase Auth and a PostgreSQL relay for two devices on different networks. Both devices add each other’s invites before the relay accepts messages. Online transfers use an AES-SIV key derived from the paired device keys and authenticate receipts before removing items from the local outbox. The relay can see routing identifiers, timestamps, and encrypted payload sizes. The SQLite outbox stores pending transfers for both routes.
 
 ## DEC-006 · XDG login registration on Linux
 

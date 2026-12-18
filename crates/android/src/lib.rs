@@ -11,10 +11,11 @@ use jni::{
     EnvUnowned,
     errors::ThrowRuntimeExAndDefault,
     objects::{JByteArray, JObject, JString},
+    sys::jboolean,
 };
 use n4tsuclip_core::{
     ConversationContent, DEFAULT_PORT, Direction, Event, Item, Kind, Lan, MAX_FILE_BYTES,
-    REACTIONS, Store, decode_attachment, decode_png, parse_endpoint,
+    OnlineAction, REACTIONS, Store, decode_attachment, decode_png, parse_endpoint,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,6 +28,7 @@ struct Session {
     lan: Lan,
     events: Receiver<Event>,
     pending_clip: Option<(i64, Uuid)>,
+    lan_allowed: bool,
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
@@ -53,6 +55,9 @@ enum Request {
     },
     Pair {
         address: String,
+    },
+    Online {
+        command: OnlineAction,
     },
     Confirm {
         id: Uuid,
@@ -112,6 +117,11 @@ impl Session {
                 focused,
             } => return self.poll(peer, history, focused),
             Request::Pair { address } => self.lan.pair_endpoint(parse_endpoint(&address)?)?,
+            Request::Online { command } => {
+                return Ok(serde_json::to_value(
+                    self.lan.online_action_blocking(command)?,
+                )?);
+            }
             Request::Confirm { id, accepted } => self.lan.answer_pair(id, accepted)?,
             Request::Sync { enabled } => {
                 let mut settings = self.store.settings()?;
@@ -232,6 +242,7 @@ impl Session {
             json!({
                 "id": id, "name": saved.device.name, "platform": saved.device.platform,
                 "online": self.lan.presence(id).is_some_and(|status| status.reachable),
+                "cloud_route": saved.is_online_peer(),
                 "send": saved.send_copies, "apply": saved.apply_copies,
                 "preview": summary.map(|entry| entry.preview.as_str()),
                 "status": summary.filter(|entry| entry.outgoing).map(|entry| format!("{:?}", entry.state)),
@@ -298,6 +309,7 @@ impl Session {
         Ok(json!({
             "devices": devices, "endpoints": endpoints, "requests": requests, "peer": peer, "messages": messages,
             "clips": clips, "sync": settings.sync, "notice": notice, "apply": apply,
+            "account": self.lan.online_status(),
             "reactions": REACTIONS,
         }))
     }
@@ -332,6 +344,7 @@ pub extern "system" fn Java_com_n4tsu_clip_Native_start<'a>(
     path: JString<'a>,
     name: JString<'a>,
     key: JByteArray<'a>,
+    lan_allowed: jboolean,
 ) -> JString<'a> {
     env.with_env(|env| -> jni::errors::Result<_> {
         let path = PathBuf::from(path.try_to_string(env)?);
@@ -339,16 +352,25 @@ pub extern "system" fn Java_com_n4tsu_clip_Native_start<'a>(
         let key = Zeroizing::new(env.convert_byte_array(&key)?);
         let result = (|| {
             let mut session = session()?;
-            if session.is_none() {
+            if session
+                .as_ref()
+                .is_none_or(|session| session.lan_allowed != lan_allowed)
+            {
+                *session = None;
                 let key = key.as_slice().try_into().context("Invalid cache key")?;
                 let store = Arc::new(Store::open(&path, &name, key)?);
-                let lan = Lan::start(Arc::clone(&store), DEFAULT_PORT, true)?;
+                let lan = if lan_allowed {
+                    Lan::start(Arc::clone(&store), DEFAULT_PORT, true)?
+                } else {
+                    Lan::start_online_only(Arc::clone(&store))?
+                };
                 let events = lan.subscribe();
                 *session = Some(Session {
                     store,
                     lan,
                     events,
                     pending_clip: None,
+                    lan_allowed,
                 });
             }
             Ok(json!({}))

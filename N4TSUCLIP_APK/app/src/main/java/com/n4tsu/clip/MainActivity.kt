@@ -108,7 +108,7 @@ class MainActivity : ComponentActivity() {
         var exportRow by rememberSaveable { mutableStateOf<Long?>(null) }
         var answering by remember { mutableStateOf<String?>(null) }
         val sync = snapshot.optBoolean("sync")
-        val canRead = active && focused && allowed && started
+        val canRead = active && focused && started
         val chatPeer = peer.takeIf { screen == "Chats" }
         val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { refreshPermission() }
 
@@ -143,6 +143,12 @@ class MainActivity : ComponentActivity() {
             draft = next
         }
 
+        fun openChat(id: String) {
+            if (peer != id) setDraft(null)
+            peer = id
+            screen = "Chats"
+        }
+
         val attach = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) runAction { setDraft(files.stage(uri)) }
         }
@@ -156,10 +162,10 @@ class MainActivity : ComponentActivity() {
         }
 
         LaunchedEffect(allowed, restart) {
-            if (!allowed || started) return@LaunchedEffect
+            started = false
             error = null
             try {
-                files.start()
+                files.start(allowed)
                 started = true
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -171,7 +177,7 @@ class MainActivity : ComponentActivity() {
         }
 
         LaunchedEffect(allowed, started, active, chatPeer, screen) {
-            if (!allowed || !started || !active) return@LaunchedEffect
+            if (!started || !active) return@LaunchedEffect
             while (isActive) {
                 try {
                     val next = call("poll", "peer" to chatPeer, "history" to (screen == "Clipboard"), "focused" to focused)
@@ -249,7 +255,6 @@ class MainActivity : ComponentActivity() {
                 Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Image(painterResource(R.drawable.n4tsuclip), null, Modifier.size(34.dp))
                     Text("N4TSUCLIP", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                    if (started && allowed && error == null) Text("LAN ready", color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.labelMedium)
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (tab in listOf("Chats", "Clipboard", "Devices")) {
@@ -258,18 +263,12 @@ class MainActivity : ComponentActivity() {
                         else OutlinedButton({ screen = tab }, modifier) { Text(tab) }
                     }
                 }
-                if (!allowed) {
-                    Text("Allow local network access to find and connect to your devices.")
-                    Button({ permission.launch(LOCAL_NETWORK) }) { Text("Allow local network") }
-                } else if (!started || error != null) {
+                if (!started || error != null) {
                     Text(error ?: "Opening encrypted storage…")
                     if (!started && error != null) OutlinedButton({ restart++ }) { Text("Retry") }
                 } else when (screen) {
                     "Chats" -> if (selected == null) {
-                        ChatList(devices, openDevices = { screen = "Devices" }) { id ->
-                            if (peer != id) setDraft(null)
-                            peer = id
-                        }
+                        ChatList(devices, openDevices = { screen = "Devices" }, openChat = ::openChat)
                     } else {
                         val messages = if (snapshot.optionalString("peer") == chatPeer) snapshot.entries("messages") else emptyList()
                         ChatPane(selected, messages, snapshot.reactions(), draft, busy, canRead,
@@ -297,7 +296,7 @@ class MainActivity : ComponentActivity() {
                             if (files.copyItem(row, image) { focused && active }) notice("Copied")
                         }
                     }
-                    "Devices" -> DevicesPane(snapshot, busy,
+                    "Devices" -> DevicesPane(snapshot, busy, allowed, { permission.launch(LOCAL_NETWORK) },
                         pair = { address -> runAction { call("pair", "address" to address) } },
                         sync = { enabled -> runAction {
                             lastClip = files.revision(revision)
@@ -306,6 +305,31 @@ class MainActivity : ComponentActivity() {
                         update = { id, send, apply -> runAction { call("peer_sync", "peer" to id, "send" to send, "apply" to apply) } },
                         forget = { id -> runAction { call("forget", "peer" to id) } },
                         copyAddress = { address -> files.copyAddress(address); notice("Address copied") },
+                        openChat = ::openChat,
+                        online = {
+                            OnlinePane(snapshot.optJSONObject("account"), busy) { command, done ->
+                                runAction {
+                                    val result = try {
+                                        val reply = call("online", "command" to command)
+                                        when (reply.optString("result")) {
+                                            "invite" -> {
+                                                files.copyInvite(reply.getString("value"))
+                                                notice("Online invite copied. Share it privately.")
+                                            }
+                                            "notice" -> notice(reply.getString("value"))
+                                            "confirm_email" -> notice("Check your email for the confirmation code.")
+                                            "reset_email_sent" -> notice("A reset code was requested for that email.")
+                                        }
+                                        Result.success(reply)
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (failure: Exception) {
+                                        Result.failure(failure)
+                                    }
+                                    done(result)
+                                }
+                            }
+                        },
                     )
                 }
             }

@@ -15,6 +15,7 @@ pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 12_000_000;
+pub const EMOJI_CATALOG: &str = include_str!("../assets/emoji.tsv");
 pub const REACTIONS: &[(&str, &str)] = &[
     ("❤", "Love"),
     ("😆", "Laugh"),
@@ -266,6 +267,13 @@ pub struct Peer {
     pub send_copies: bool,
     pub apply_copies: bool,
     pub(crate) public_key: [u8; 32],
+    pub(crate) online: Option<(Uuid, Uuid)>,
+}
+
+impl Peer {
+    pub fn is_online_peer(&self) -> bool {
+        self.online.is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,6 +337,7 @@ pub enum ConversationContent {
 
 pub struct ConversationEntry {
     pub row: i64,
+    pub message_group: Option<Uuid>,
     pub outgoing: bool,
     pub content: ConversationContent,
     pub at: i64,

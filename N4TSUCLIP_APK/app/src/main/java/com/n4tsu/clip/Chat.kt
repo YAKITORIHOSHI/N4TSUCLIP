@@ -102,7 +102,11 @@ internal fun ChatPane(
         OutlinedButton(back) { Text("Back") }
         Column(Modifier.weight(1f)) {
             Text(device.getString("name"), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(if (device.getBoolean("online")) "Online" else "Offline", style = MaterialTheme.typography.bodySmall)
+            Text(
+                if (device.optBoolean("cloud_route")) "Online relay"
+                else if (device.getBoolean("online")) "LAN" else "LAN offline",
+                style = MaterialTheme.typography.bodySmall,
+            )
         }
         if (messages.any { it.getString("state") in listOf("Queued", "Sent") }) {
             OutlinedButton(retry, enabled = !busy) { Text("Retry") }
@@ -115,7 +119,7 @@ internal fun ChatPane(
             verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 4.dp),
         ) {
             items(displayed, key = { it.getLong("row") }) { message ->
-                Message(message, reactions, atlas, busy, download, copy, react, cancel)
+                Message(message, reactions, atlas, busy, device.optBoolean("cloud_route"), download, copy, react, cancel)
             }
         }
         Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
@@ -150,6 +154,7 @@ private fun Message(
     reactions: List<Pair<String, String>>,
     atlas: List<ImageBitmap>,
     busy: Boolean,
+    cloud: Boolean,
     download: (Long, String) -> Unit,
     copy: (Long) -> Unit,
     react: (Long, String) -> Unit,
@@ -182,7 +187,9 @@ private fun Message(
                 message.optionalString("error")?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (pending) {
-                        OutlinedButton({ cancel(row) }, enabled = !busy) { Text("Cancel transfer") }
+                        if (!cloud || state == "Queued") {
+                            OutlinedButton({ cancel(row) }, enabled = !busy) { Text("Cancel transfer") }
+                        }
                     } else {
                         if (attachment) OutlinedButton({ download(row, text) }, enabled = !busy) { Text("Download") }
                         else OutlinedButton({ copy(row) }, enabled = !busy) { Text("Copy") }

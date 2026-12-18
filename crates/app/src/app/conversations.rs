@@ -1,10 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    io::Write,
-    path::{Path, PathBuf},
-    sync::Arc,
-    thread,
-};
+use std::{collections::BTreeMap, io::Write, path::Path, sync::Arc, thread};
 
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, Align, Layout, Rect, TextureHandle, Ui, UiBuilder, vec2};
@@ -15,11 +9,14 @@ use n4tsuclip_core::{
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
-use super::{App, Dialog, Job, desktop, elapsed, format_bytes, image_texture, theme};
+use super::{App, Dialog, Job, check_timestamp, desktop, format_bytes, image_texture, theme};
 use crate::{
     desktop::DesktopEvent,
     theme::{ACCENT, AMBER, CARD, GREEN, INK, Icon, LAVENDER, MUTED, PANEL, QUIET, RED, WELL},
 };
+
+pub(super) mod emoji;
+pub(super) mod markdown;
 
 const PAGE_SIZE: usize = 60;
 
@@ -28,6 +25,7 @@ struct Draft {
     text: String,
     image: Option<Attachment>,
     file: Option<Attachment>,
+    pasting: bool,
 }
 
 struct Attachment {
@@ -44,11 +42,12 @@ enum Thumbnail {
 pub(super) struct Conversations {
     pub(super) selected: Option<Uuid>,
     drafts: BTreeMap<Uuid, Draft>,
-    entries: Vec<ConversationEntry>,
+    messages: Vec<Vec<ConversationEntry>>,
     summaries: Vec<ConversationSummary>,
     thumbnails: BTreeMap<i64, Thumbnail>,
     reaction_icons: Option<TextureHandle>,
-    archive: Option<PathBuf>,
+    pub(super) markdown: markdown::Renderer,
+    pub(super) backing_up: bool,
     issue: Option<String>,
     limit: usize,
     has_earlier: bool,
@@ -59,8 +58,8 @@ impl Conversations {
     fn select(&mut self, peer: Option<Uuid>) {
         if self.selected != peer {
             self.selected = peer;
-            self.archive = None;
-            self.entries.clear();
+            self.messages.clear();
+            self.markdown.clear_chat();
             self.thumbnails
                 .retain(|_, value| matches!(value, Thumbnail::Loading));
             self.limit = PAGE_SIZE;
@@ -70,25 +69,25 @@ impl Conversations {
         }
     }
 
-    pub(super) fn stage(
-        &mut self,
-        peer: Uuid,
-        file: Item,
-        texture: Option<TextureHandle>,
-        clipboard: bool,
-    ) {
-        let draft = self.drafts.entry(peer).or_default();
-        let slot = if clipboard {
-            &mut draft.image
-        } else {
-            &mut draft.file
-        };
-        *slot = Some(Attachment { file, texture });
+    pub(super) fn stage_file(&mut self, peer: Uuid, file: Item, texture: Option<TextureHandle>) {
+        self.drafts.entry(peer).or_default().file = Some(Attachment { file, texture });
+    }
+
+    pub(super) fn finish_paste(&mut self, peer: Uuid, image: Option<(Item, TextureHandle)>) {
+        if let Some(draft) = self.drafts.get_mut(&peer) {
+            draft.pasting = false;
+            if let Some((file, texture)) = image {
+                draft.image = Some(Attachment {
+                    file,
+                    texture: Some(texture),
+                });
+            }
+        }
     }
 
     pub(super) fn finish_thumbnail(&mut self, row: i64, texture: Option<TextureHandle>) {
         self.thumbnails.remove(&row);
-        if self.entries.iter().any(|entry| entry.row == row) {
+        if self.messages.iter().flatten().any(|entry| entry.row == row) {
             self.thumbnails.insert(row, Thumbnail::Ready(texture));
         }
     }
@@ -105,11 +104,12 @@ impl Conversations {
         let Some(peer) = self.selected else { return };
         if !self.dirty
             && self.issue.is_none()
-            && !self.entries.iter().any(|entry| entry.state.is_pending())
+            && !self
+                .messages
+                .iter()
+                .flatten()
+                .any(|entry| entry.state.is_pending())
         {
-            if self.archive.is_none() && !self.entries.is_empty() {
-                self.archive = store.conversation_archive(peer).ok().flatten();
-            }
             return;
         }
         self.dirty = false;
@@ -117,14 +117,26 @@ impl Conversations {
             .conversation(peer, self.limit + 1)
             .and_then(|entries| Ok((entries, store.conversation_summaries()?)))
         {
-            Ok((mut entries, summaries)) => {
-                self.has_earlier = entries.len() > self.limit;
-                if self.has_earlier {
-                    entries.remove(0);
+            Ok((entries, summaries)) => {
+                let mut messages: Vec<Vec<ConversationEntry>> = Vec::new();
+                for entry in entries {
+                    if let Some(previous) = messages.last_mut()
+                        && entry.message_group.is_some()
+                        && previous[0].message_group == entry.message_group
+                        && previous[0].outgoing == entry.outgoing
+                    {
+                        previous.push(entry);
+                    } else {
+                        messages.push(vec![entry]);
+                    }
                 }
-                self.entries = entries;
+                self.has_earlier = messages.len() > self.limit;
+                if self.has_earlier {
+                    messages.remove(0);
+                }
+                self.messages = messages;
+                self.markdown.retain_chat(&self.messages);
                 self.summaries = summaries;
-                self.archive = store.conversation_archive(peer).ok().flatten();
                 self.issue = None;
             }
             Err(error) => self.issue = Some(error.to_string()),
@@ -151,7 +163,7 @@ impl App {
 
         let width = ui.available_width();
         let sidebar = (width * 0.26).clamp(194.0, 286.0);
-        let chat_width = width - sidebar - ui.spacing().item_spacing.x - 28.0;
+        let chat_width = width - sidebar - ui.spacing().item_spacing.x - 32.0;
         let panel_height = (height - 28.0).max(310.0);
         ui.horizontal_top(|ui| {
             let mut selected = self.conversations.selected;
@@ -224,37 +236,75 @@ impl App {
             .lan
             .presence(peer)
             .is_some_and(|status| status.reachable);
-        let mut copy_archive = false;
+        let cloud = self
+            .view
+            .peers
+            .iter()
+            .find(|entry| entry.device.id == peer)
+            .is_some_and(Peer::is_online_peer);
+        let mut backup = false;
         ui.horizontal(|ui| {
-            theme::title(ui, &super::shorten(name, 36));
-            theme::status(
-                ui,
-                if online { "Online" } else { "Offline" },
-                if online { GREEN } else { QUIET },
-            );
-            if self.conversations.archive.is_some() {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    copy_archive = theme::action(ui, "Copy archive path", false).clicked();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.conversations.backing_up {
+                    ui.spinner().on_hover_text("Preparing conversation backup");
+                    ui.label(theme::text("Backing up…", 12.5, MUTED));
+                } else {
+                    backup = ui
+                        .add_enabled(
+                            !self.conversations.messages.is_empty(),
+                            theme::button("Back up"),
+                        )
+                        .on_hover_text(
+                            "Save a readable copy of this conversation and its attachments",
+                        )
+                        .clicked();
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    theme::status(
+                        ui,
+                        if cloud {
+                            "Online relay"
+                        } else if online {
+                            "LAN"
+                        } else {
+                            "LAN offline"
+                        },
+                        if cloud {
+                            LAVENDER
+                        } else if online {
+                            GREEN
+                        } else {
+                            QUIET
+                        },
+                    );
+                    ui.add(egui::Label::new(theme::strong(name, 17.0, INK)).truncate())
+                        .on_hover_text(name);
                 });
-            }
+            });
         });
-        if copy_archive && let Some(path) = &self.conversations.archive {
-            self.clipboard_job(Job::CopyText(path.to_string_lossy().into_owned()));
+        if backup {
+            self.choose_backup(ui.ctx(), peer);
         }
         ui.separator();
-        let attached = self
-            .conversations
-            .drafts
-            .get(&peer)
-            .is_some_and(|draft| draft.image.is_some() || draft.file.is_some());
-        let composer_height = if attached { 204.0 } else { 126.0 };
-        let log_height =
-            (ui.available_height() - composer_height - ui.spacing().item_spacing.y).max(120.0);
-        self.message_log(ui, peer, log_height);
-        self.message_input(ui, peer);
+        let composer_size = ui.id().with("composer-height");
+        let height = ui
+            .data(|data| data.get_temp::<f32>(composer_size))
+            .unwrap_or(74.0);
+        let log_height = (ui.available_height() - height - ui.spacing().item_spacing.y).max(0.0);
+        self.message_log(ui, peer, log_height, cloud);
+        let measured = ui
+            .scope(|ui| self.message_input(ui, peer))
+            .response
+            .rect
+            .height();
+        if (measured - height).abs() > 0.5 {
+            ui.data_mut(|data| data.insert_temp(composer_size, measured));
+            ui.ctx().request_repaint();
+        }
     }
 
-    fn message_log(&mut self, ui: &mut Ui, peer: Uuid, height: f32) {
+    fn message_log(&mut self, ui: &mut Ui, peer: Uuid, height: f32, cloud: bool) {
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
         let icons = self.conversations.reaction_icons.get_or_insert_with(|| {
             let sprite = decode_png(include_bytes!("../../assets/reactions.png"))
                 .expect("embedded reaction icons");
@@ -279,7 +329,7 @@ impl App {
             .show(ui, |ui| {
                 if let Some(issue) = &self.conversations.issue {
                     ui.label(theme::text(issue, 13.0, RED));
-                } else if self.conversations.entries.is_empty() {
+                } else if self.conversations.messages.is_empty() {
                     ui.label(theme::text(
                         "Send a message or attach a file to start the conversation.",
                         14.0,
@@ -289,147 +339,91 @@ impl App {
                 if self.conversations.has_earlier {
                     load_earlier = theme::action(ui, "Load earlier messages", false).clicked();
                 }
-                for entry in &self.conversations.entries {
-                    ui.push_id(entry.row, |ui| {
-                        let align = if entry.outgoing {
-                            Align::Max
+                for message in &self.conversations.messages {
+                    let first = &message[0];
+                    let key = (
+                        first.message_group,
+                        first.outgoing,
+                        first.message_group.is_none().then_some(first.row),
+                    );
+                    ui.push_id(key, |ui| {
+                        let layout = if first.outgoing {
+                            Layout::right_to_left(Align::Center)
                         } else {
-                            Align::Min
+                            Layout::left_to_right(Align::Center)
                         };
-                        let picture = self.conversations.thumbnails.get(&entry.row);
-                        let max_width = (ui.available_width() * 0.86).min(560.0);
+                        let bounds = (ui.available_width() - 54.0).clamp(30.0, 544.0);
+                        let width =
+                            message_width(ui, message, &self.conversations.thumbnails, bounds);
                         let bubble = ui
-                            .with_layout(Layout::top_down(align), |ui| {
-                                let fill = if entry.outgoing {
+                            .with_layout(layout, |ui| {
+                                let fill = if first.outgoing {
                                     egui::Color32::from_rgb(54, 57, 110)
                                 } else {
                                     PANEL
                                 };
-                                theme::card(fill, 10)
+                                let bubble = theme::card(fill, 8)
                                     .corner_radius(12)
                                     .show(ui, |ui| {
-                                        ui.set_max_width(max_width);
-                                        match &entry.content {
-                                            ConversationContent::Text(text) => {
-                                                ui.label(theme::text(text, 14.5, INK));
-                                            }
-                                            ConversationContent::File { name, size } => {
-                                                let image = image_name(name)
-                                                    && !matches!(
-                                                        picture,
-                                                        Some(Thumbnail::Ready(None))
-                                                    );
-                                                if let Some(Thumbnail::Ready(Some(texture))) =
-                                                    picture
-                                                {
-                                                    let reply = ui.add(
-                                                        egui::Button::new(picture_widget(
-                                                            texture,
-                                                            name,
-                                                            vec2(max_width.min(336.0), 224.0),
-                                                        ))
-                                                        .frame(true),
-                                                    );
-                                                    reply.widget_info(|| {
-                                                        egui::WidgetInfo::labeled(
-                                                            egui::WidgetType::Button,
-                                                            true,
-                                                            format!("Preview {name}"),
-                                                        )
-                                                    });
-                                                    if reply.clicked() {
-                                                        action = Some(MessageAction::Preview(
-                                                            entry.row,
-                                                            name.clone(),
-                                                            texture.clone(),
-                                                        ));
+                                        ui.set_width(width);
+                                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                            for entry in message {
+                                                match &entry.content {
+                                                    ConversationContent::Text(text) => {
+                                                        self.conversations
+                                                            .markdown
+                                                            .chat(ui, entry.row, text);
                                                     }
-                                                    reply.context_menu(|ui| {
-                                                        if theme::action(
+                                                    ConversationContent::File { name, size } => {
+                                                        let picture = self
+                                                            .conversations
+                                                            .thumbnails
+                                                            .get(&entry.row);
+                                                        let caption = attachment_message(
                                                             ui,
-                                                            "Download image",
-                                                            false,
-                                                        )
-                                                        .clicked()
+                                                            entry.row,
+                                                            name,
+                                                            *size,
+                                                            picture,
+                                                            &mut action,
+                                                        );
+                                                        if picture.is_none()
+                                                            && image_name(name)
+                                                            && loading + thumbnails.len() < 2
+                                                            && ui.is_rect_visible(
+                                                                caption.expand(180.0),
+                                                            )
                                                         {
-                                                            action = Some(MessageAction::Download(
-                                                                entry.row,
-                                                                name.clone(),
-                                                            ));
-                                                            ui.close();
+                                                            thumbnails.push(entry.row);
                                                         }
-                                                        if theme::action(ui, "Copy image", false)
-                                                            .clicked()
-                                                        {
-                                                            action = Some(MessageAction::Copy(
-                                                                entry.row,
-                                                            ));
-                                                            ui.close();
-                                                        }
-                                                    });
-                                                } else {
-                                                    let title = ui.add(
-                                                        egui::Label::new(theme::strong(
-                                                            name, 14.0, INK,
-                                                        ))
-                                                        .truncate()
-                                                        .selectable(false),
-                                                    );
-                                                    if picture.is_none()
-                                                        && image
-                                                        && loading + thumbnails.len() < 2
-                                                        && ui.is_rect_visible(
-                                                            title.rect.expand(200.0),
-                                                        )
-                                                    {
-                                                        thumbnails.push(entry.row);
                                                     }
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(theme::text(
-                                                            format_bytes(*size),
-                                                            12.0,
-                                                            MUTED,
-                                                        ));
-                                                        if !image
-                                                            && theme::action(ui, "Download", false)
-                                                                .clicked()
-                                                        {
-                                                            action = Some(MessageAction::Download(
-                                                                entry.row,
-                                                                name.clone(),
-                                                            ));
-                                                        }
-                                                    });
                                                 }
                                             }
-                                        }
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(theme::text(elapsed(entry.at), 11.5, MUTED));
-                                            if entry.outgoing {
-                                                let (label, color) = delivery_label(entry.state);
-                                                ui.label(theme::strong(label, 11.5, color));
-                                            }
-                                            if entry.state.is_pending() {
-                                                if theme::action(ui, "Cancel", false).clicked() {
-                                                    action = Some(MessageAction::Cancel(entry.row));
-                                                }
-                                            } else if entry.state != TransferState::Cancelled {
-                                                reaction_picker(ui, entry, icons, &mut action);
-                                            }
+                                            show_reactions(ui, first, icons);
                                         });
-                                        if let Some(error) = &entry.last_error {
-                                            ui.label(theme::text(error, 11.5, AMBER));
-                                        }
                                     })
-                                    .response
+                                    .response;
+                                message_menu(
+                                    ui,
+                                    message,
+                                    icons,
+                                    self.conversations.backing_up,
+                                    cloud,
+                                    &mut action,
+                                );
+                                bubble
                             })
                             .inner;
                         if focused
-                            && !entry.outgoing
-                            && !entry.seen
+                            && !first.outgoing
                             && ui.clip_rect().intersect(bubble.rect).height() >= 16.0
                         {
-                            seen.push(entry.row);
+                            seen.extend(
+                                message
+                                    .iter()
+                                    .filter(|entry| !entry.seen)
+                                    .map(|entry| entry.row),
+                            );
                         }
                     });
                 }
@@ -453,10 +447,18 @@ impl App {
             }
         }
         match action {
-            Some(MessageAction::Preview(row, name, texture)) => {
+            Some(MessageAction::PreviewImage(row, name, texture)) => {
                 self.dialog = Some(Dialog::AttachmentImage { row, name, texture });
             }
+            Some(MessageAction::PreviewText(row, name)) => self.preview_text(ui.ctx(), row, name),
             Some(MessageAction::Download(row, name)) => self.save_attachment(ui.ctx(), row, &name),
+            Some(MessageAction::CopyText(text)) => self.clipboard_job(Job::CopyText(text)),
+            Some(MessageAction::Retry(row)) => {
+                let result = self.store.retry_message(row);
+                self.conversations.dirty = true;
+                self.lan.wake_outbox();
+                self.report(result, "Retrying message");
+            }
             Some(MessageAction::Copy(row)) => self.clipboard_job(Job::CopyAttachmentImage(row)),
             Some(MessageAction::Cancel(row)) => {
                 let result = self.store.cancel(row);
@@ -477,62 +479,111 @@ impl App {
     fn message_input(&mut self, ui: &mut Ui, peer: Uuid) {
         let mut attach = false;
         let mut paste = false;
+        let mut paste_button = false;
         let mut send = false;
-        let mut retry = false;
-        let pending = self
-            .conversations
-            .entries
-            .iter()
-            .any(|entry| entry.state.is_pending());
+        let enabled = !self.conversations.backing_up && self.dialog.is_none();
         let draft = self.conversations.drafts.entry(peer).or_default();
-        theme::card(CARD, 11).corner_radius(16).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if draft.image.is_some() || draft.file.is_some() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.push_id("clipboard", |ui| draft_attachment(ui, &mut draft.image, "Remove clipboard image"));
-                    ui.push_id("file", |ui| draft_attachment(ui, &mut draft.file, "Remove attached file"));
-                });
-            }
-            let input = egui::ScrollArea::vertical().max_height(60.0).auto_shrink([false, false]).show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut draft.text)
-                        .id_salt(("message-input", peer))
-                        .hint_text(theme::text("Write a message…", 15.0, MUTED))
-                        .font(theme::font(15.0, false))
-                        .text_color(INK)
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin::same(5))
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .return_key(egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Enter))
-                        .char_limit(MAX_TEXT_BYTES),
-                )
-            }).inner;
-            paste = input.has_focus() && ui.input(|input| input.events.iter().any(|event| {
-                matches!(event, egui::Event::Paste(_))
-                    || matches!(event, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command)
-            }));
-            let can_send = !draft.text.trim().is_empty() || draft.image.is_some() || draft.file.is_some();
-            ui.separator();
-            ui.horizontal(|ui| {
-                attach = theme::action(ui, "+  Attach file", false).clicked();
-                if pending {
-                    retry = theme::action(ui, "Retry queued", false).clicked();
+        ui.add_enabled_ui(enabled, |ui| {
+            theme::card(CARD, 8).corner_radius(12).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if draft.image.is_some() || draft.file.is_some() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.push_id("clipboard", |ui| {
+                            draft_attachment(ui, &mut draft.image, "Remove clipboard image")
+                        });
+                        ui.push_id("file", |ui| {
+                            draft_attachment(ui, &mut draft.file, "Remove attached file")
+                        });
+                    });
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    send = ui.add_enabled_ui(can_send, |ui| {
-                        theme::action(ui, "Send", true).on_hover_text("Send message (Ctrl or ⌘ + Enter)").clicked()
-                    }).inner;
+
+                let id = ui.make_persistent_id(("message-input", peer));
+                let shortcut = ui.is_enabled()
+                    && ui.memory(|mem| mem.has_focus(id))
+                    && ui.input_mut(take_send_shortcut);
+                let output = egui::ScrollArea::vertical()
+                    .max_height(76.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::TextEdit::multiline(&mut draft.text)
+                            .id(id)
+                            .hint_text(theme::text("Write a message…", 15.0, MUTED))
+                            .font(theme::font(15.0, false))
+                            .text_color(INK)
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::same(3))
+                            .desired_rows(1)
+                            .desired_width(f32::INFINITY)
+                            .char_limit(MAX_TEXT_BYTES)
+                            .show(ui)
+                    })
+                    .inner;
+                paste = ui.is_enabled()
+                    && !draft.pasting
+                    && output.response.has_focus()
+                    && ui.input(|input| {
+                        input.events.iter().any(|event| {
+                            matches!(event, egui::Event::Paste(_))
+                        // egui-winit consumes paste presses even when the clipboard has no text.
+                        || matches!(event, egui::Event::Key { key, pressed: false, modifiers, .. }
+                            if *key == egui::Key::Paste
+                                || *key == egui::Key::V && modifiers.command
+                                || cfg!(windows) && *key == egui::Key::Insert && modifiers.shift)
+                        })
+                    });
+
+                let mut inserted = None;
+                ui.horizontal(|ui| {
+                    attach = theme::action(ui, "+  Attach file", false).clicked();
+                    let pick = theme::icon_button(ui, Icon::Emoji, "Insert emoji", 29.0, false);
+                    inserted = emoji::popup(ui, &pick);
+                    paste_button = ui
+                        .add_enabled_ui(!draft.pasting, |ui| {
+                            theme::icon_button(
+                                ui,
+                                Icon::Image,
+                                "Paste clipboard image",
+                                29.0,
+                                false,
+                            )
+                            .clicked()
+                        })
+                        .inner;
+                    if draft.pasting {
+                        ui.spinner().on_hover_text("Reading clipboard");
+                    }
+                    let can_send = !draft.pasting
+                        && !paste
+                        && !paste_button
+                        && (!draft.text.trim().is_empty()
+                            || draft.image.is_some()
+                            || draft.file.is_some());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        send = ui
+                            .add_enabled_ui(can_send, |ui| {
+                                theme::action(ui, "Send", true)
+                                    .on_hover_text("Send message (Alt + Enter or Ctrl/⌘ + Enter)")
+                                    .clicked()
+                            })
+                            .inner
+                            || can_send && shortcut;
+                    });
                 });
+                if let Some(symbol) = inserted {
+                    insert_emoji(ui, &mut draft.text, output, symbol);
+                } else if send {
+                    output.response.request_focus();
+                }
             });
-            if can_send && input.has_focus() {
-                send |= ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-            }
-            if send {
-                input.request_focus();
-            }
         });
-        if send {
+        if paste || paste_button {
+            let result = self.clipboard.send(Job::StageImage {
+                peer,
+                explicit: paste_button,
+            });
+            draft.pasting = result.is_ok();
+            self.report(result, "");
+        } else if send {
             let result = (|| {
                 let text = (!draft.text.trim().is_empty())
                     .then(|| Item::text(Kind::Chat, draft.text.as_str()))
@@ -556,14 +607,55 @@ impl App {
         if attach {
             self.choose_attachment(ui.ctx(), peer);
         }
-        if paste {
-            self.clipboard_job(Job::StageImage(peer));
-        }
-        if retry {
-            let result = self.store.retry_queued();
-            self.lan.wake_outbox();
-            self.report(result, "Queued transfers will retry");
-        }
+    }
+
+    fn choose_backup(&mut self, ctx: &egui::Context, peer: Uuid) {
+        let ctx = ctx.clone();
+        let events = self.ui_events.clone();
+        let store = Arc::clone(&self.store);
+        let worker = thread::Builder::new()
+            .name("n4tsuclip-backup".into())
+            .spawn(move || {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Choose where to save the conversation backup");
+                if let Some(dirs) = directories::UserDirs::new() {
+                    let documents = dirs
+                        .document_dir()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| dirs.home_dir().join("Documents"));
+                    dialog = dialog.set_directory(&documents);
+                    #[cfg(target_os = "linux")]
+                    if let Some(folder) = documents.join("").to_str() {
+                        // rfd's Zenity fallback only forwards the filename hint.
+                        dialog = dialog.set_file_name(folder);
+                    }
+                }
+                let result = dialog
+                    .pick_folder()
+                    .map(|folder| store.backup_conversation(peer, &folder))
+                    .transpose();
+                desktop::signal(&events, &ctx, DesktopEvent::BackupFinished(result));
+            });
+        self.conversations.backing_up = worker.is_ok();
+        self.report(worker.map(|_| ()).map_err(Into::into), "");
+    }
+
+    fn preview_text(&mut self, ctx: &egui::Context, row: i64, name: String) {
+        self.dialog = Some(Dialog::AttachmentText {
+            row,
+            name,
+            text: None,
+        });
+        let ctx = ctx.clone();
+        let store = Arc::clone(&self.store);
+        let events = self.ui_events.clone();
+        thread::spawn(move || {
+            let result = store.item(row).and_then(|item| {
+                ensure!(item.kind() == Kind::File, "Attachment is unavailable");
+                Ok(markdown::preview(item.data()))
+            });
+            desktop::signal(&events, &ctx, DesktopEvent::TextPreview { row, result });
+        });
     }
 
     fn choose_attachment(&self, ctx: &egui::Context, peer: Uuid) {
@@ -661,11 +753,211 @@ fn feedback(
 }
 
 enum MessageAction {
-    Preview(i64, String, TextureHandle),
+    PreviewImage(i64, String, TextureHandle),
+    PreviewText(i64, String),
     Download(i64, String),
     Copy(i64),
     Cancel(i64),
+    Retry(i64),
+    CopyText(String),
     React(i64, &'static str),
+}
+
+fn take_send_shortcut(input: &mut egui::InputState) -> bool {
+    let mut send = false;
+    input.events.retain(|event| {
+        if let egui::Event::Key {
+            key: egui::Key::Enter,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } = event
+            && (*modifiers == egui::Modifiers::ALT
+                || modifiers.command && !modifiers.alt && !modifiers.shift)
+        {
+            send |= !repeat;
+            false
+        } else {
+            true
+        }
+    });
+    send
+}
+
+fn insert_emoji(
+    ui: &Ui,
+    text: &mut String,
+    mut output: egui::text_edit::TextEditOutput,
+    symbol: &str,
+) {
+    use egui::{
+        TextBuffer,
+        text::{CCursor, CCursorRange},
+    };
+    let end = text.chars().count();
+    let range = output
+        .cursor_range
+        .or_else(|| output.state.cursor.char_range())
+        .map_or(end..end, |range| range.as_sorted_char_range());
+    if text.len() - text.char_range(range.clone()).len() + symbol.len() <= MAX_TEXT_BYTES {
+        text.delete_char_range(range.clone());
+        let added = text.insert_text(symbol, range.start);
+        output
+            .state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(range.start + added))));
+        output.state.store(ui.ctx(), output.response.id);
+    }
+    output.response.request_focus();
+}
+
+fn attachment_message(
+    ui: &mut Ui,
+    row: i64,
+    name: &str,
+    size: usize,
+    picture: Option<&Thumbnail>,
+    action: &mut Option<MessageAction>,
+) -> Rect {
+    if let Some(Thumbnail::Ready(Some(texture))) = picture {
+        let response = ui.add(
+            egui::Button::new(picture_widget(
+                texture,
+                name,
+                vec2((ui.available_width() - 12.0).min(336.0), 224.0),
+            ))
+            .frame(true),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Preview {name}"))
+        });
+        if response.clicked() {
+            *action = Some(MessageAction::PreviewImage(
+                row,
+                name.into(),
+                texture.clone(),
+            ));
+        }
+        response.context_menu(|ui| {
+            if theme::action(ui, "Download image", false).clicked() {
+                *action = Some(MessageAction::Download(row, name.into()));
+                ui.close();
+            }
+            if theme::action(ui, "Copy image", false).clicked() {
+                *action = Some(MessageAction::Copy(row));
+                ui.close();
+            }
+        });
+        response.rect
+    } else if markdown::is_previewable(name) {
+        let button = ui
+            .add(theme::button(name).truncate())
+            .on_hover_text(format!("Preview {name} · {}", format_bytes(size)));
+        if button.clicked() {
+            *action = Some(MessageAction::PreviewText(row, name.into()));
+        }
+        button.rect
+    } else if !image_name(name) || matches!(picture, Some(Thumbnail::Ready(None))) {
+        let button = ui
+            .add(theme::button(name).truncate())
+            .on_hover_text(format!("Download {name} · {}", format_bytes(size)));
+        if button.clicked() {
+            *action = Some(MessageAction::Download(row, name.into()));
+        }
+        button.rect
+    } else {
+        ui.add(egui::Label::new(theme::text(name, 13.0, MUTED)).truncate())
+            .rect
+    }
+}
+
+fn message_menu(
+    ui: &mut Ui,
+    message: &[ConversationEntry],
+    icons: &TextureHandle,
+    backing_up: bool,
+    cloud: bool,
+    action: &mut Option<MessageAction>,
+) {
+    let first = &message[0];
+    let button = theme::icon_button(
+        ui,
+        Icon::More,
+        "Message actions and delivery details",
+        26.0,
+        false,
+    );
+    if button.clicked() {
+        ui.data_mut(|data| data.remove::<bool>(button.id));
+    }
+    egui::Popup::menu(&button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_max_width(320.0);
+            ui.label(theme::text(check_timestamp(first.at), 11.5, MUTED));
+            for (index, part) in message.iter().enumerate() {
+                if index != 0 && part.state == first.state && part.last_error == first.last_error {
+                    continue;
+                }
+                let (label, color) = delivery_label(part.state);
+                let label = if message.iter().any(|entry| entry.state != first.state) {
+                    let name = match &part.content {
+                        ConversationContent::Text(_) => "Message",
+                        ConversationContent::File { name, .. } => name,
+                    };
+                    format!("{label} · {name}")
+                } else {
+                    label.to_owned()
+                };
+                ui.label(theme::strong(label, 12.0, color));
+                if let Some(error) = &part.last_error {
+                    ui.label(theme::text(error, 11.5, AMBER));
+                }
+            }
+            ui.separator();
+            if message.iter().any(|entry| entry.state.is_pending()) {
+                ui.add_enabled_ui(!backing_up, |ui| {
+                    if theme::action(ui, "Retry now", false).clicked() {
+                        *action = Some(MessageAction::Retry(first.row));
+                        ui.close();
+                    }
+                    if message.iter().any(|entry| {
+                        entry.state == TransferState::Queued || !cloud && entry.state.is_pending()
+                    }) && theme::action(ui, "Cancel queued parts", false).clicked()
+                    {
+                        *action = Some(MessageAction::Cancel(first.row));
+                        ui.close();
+                    }
+                });
+            }
+            for part in message {
+                match &part.content {
+                    ConversationContent::Text(text) => {
+                        if theme::action(ui, "Copy message", false).clicked() {
+                            *action = Some(MessageAction::CopyText(text.clone()));
+                            ui.close();
+                        }
+                    }
+                    ConversationContent::File { name, .. } => {
+                        let label = format!("Download {}", super::shorten(name, 24));
+                        if theme::action(ui, &label, false)
+                            .on_hover_text(name)
+                            .clicked()
+                        {
+                            *action = Some(MessageAction::Download(part.row, name.clone()));
+                            ui.close();
+                        }
+                    }
+                }
+            }
+            if matches!(
+                first.state,
+                TransferState::Saved | TransferState::Delivered | TransferState::Seen
+            ) {
+                reaction_picker(ui, first, icons, button.id, action);
+            }
+        });
 }
 
 fn peer_row(
@@ -677,7 +969,7 @@ fn peer_row(
 ) -> bool {
     let name = &peer.device.name;
     let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 67.0), egui::Sense::click());
+        ui.allocate_exact_size(vec2(ui.available_width(), 51.0), egui::Sense::click());
     response
         .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name));
     let painter = ui.painter();
@@ -747,18 +1039,6 @@ fn peer_row(
                 .truncate()
                 .selectable(false),
         );
-        let (label, color) = delivery_label(entry.state);
-        let age = elapsed(entry.at);
-        let detail = if entry.outgoing {
-            format!("{label} · {age}")
-        } else {
-            age
-        };
-        content.add(
-            egui::Label::new(theme::text(detail, 11.0, color))
-                .truncate()
-                .selectable(false),
-        );
     } else {
         content.label(theme::text("No messages yet", 12.0, QUIET));
     }
@@ -767,7 +1047,7 @@ fn peer_row(
 
 fn delivery_label(state: TransferState) -> (&'static str, egui::Color32) {
     match state {
-        TransferState::Saved => ("", QUIET),
+        TransferState::Saved => ("Received", MUTED),
         TransferState::Queued => ("Queued", AMBER),
         TransferState::Sent => ("Sent", MUTED),
         TransferState::Delivered => ("Delivered", LAVENDER),
@@ -776,12 +1056,52 @@ fn delivery_label(state: TransferState) -> (&'static str, egui::Color32) {
     }
 }
 
+fn message_width(
+    ui: &Ui,
+    parts: &[ConversationEntry],
+    pictures: &BTreeMap<i64, Thumbnail>,
+    bounds: f32,
+) -> f32 {
+    let width_of = |value: &str, font| {
+        if value.len() > 4096 {
+            bounds
+        } else {
+            ui.painter()
+                .layout(value.to_owned(), font, INK, bounds)
+                .size()
+                .x
+        }
+    };
+    parts
+        .iter()
+        .map(|part| match &part.content {
+            ConversationContent::Text(text) => width_of(text, theme::font(14.5, false)),
+            ConversationContent::File { name, .. } => match pictures.get(&part.row) {
+                Some(Thumbnail::Ready(Some(texture))) => {
+                    let size = picture_size(texture, vec2((bounds - 12.0).min(336.0), 224.0));
+                    size.x + 12.0
+                }
+                _ => {
+                    width_of(name, theme::font(13.0, true))
+                        + 2.0 * ui.spacing().button_padding.x
+                        + 4.0
+                }
+            },
+        })
+        .fold(44.0, f32::max)
+        .min(bounds)
+}
+
 fn picture_widget(texture: &TextureHandle, name: &str, bounds: egui::Vec2) -> egui::Image<'static> {
-    let size = texture.size_vec2();
-    let scale = (bounds.x / size.x).min(bounds.y / size.y).min(1.0);
-    egui::Image::new((texture.id(), size * scale))
+    egui::Image::new((texture.id(), picture_size(texture, bounds)))
         .corner_radius(8)
         .alt_text(name)
+}
+
+fn picture_size(texture: &TextureHandle, bounds: egui::Vec2) -> egui::Vec2 {
+    let size = texture.size_vec2();
+    let scale = (bounds.x / size.x).min(bounds.y / size.y).min(1.0);
+    size * scale
 }
 
 fn image_name(name: &str) -> bool {
@@ -826,58 +1146,54 @@ fn draft_attachment(ui: &mut Ui, attachment: &mut Option<Attachment>, remove_lab
     }
 }
 
+fn show_reactions(ui: &mut Ui, entry: &ConversationEntry, icons: &TextureHandle) {
+    if entry.my_reaction.is_none() && entry.peer_reaction.is_none() {
+        return;
+    }
+    ui.horizontal(|ui| {
+        for (reaction, label) in [
+            (entry.my_reaction.as_deref(), "Your reaction"),
+            (entry.peer_reaction.as_deref(), "Their reaction"),
+        ] {
+            let Some(symbol) = reaction else { continue };
+            if let Some(index) = REACTIONS.iter().position(|(emoji, _)| *emoji == symbol) {
+                let name = format!("{label} · {}", REACTIONS[index].1);
+                ui.add(reaction_image(icons, index, 19.0).alt_text(&name))
+                    .on_hover_text(name);
+            } else if let Some((index, name, _)) = emoji::lookup(symbol) {
+                let title = format!("{label} · {name}");
+                ui.add(emoji::image(index, 19.0).alt_text(&title))
+                    .on_hover_text(title);
+            }
+        }
+    });
+}
+
 fn reaction_picker(
     ui: &mut Ui,
     entry: &ConversationEntry,
     icons: &TextureHandle,
+    id: egui::Id,
     action: &mut Option<MessageAction>,
 ) {
-    for (reaction, label) in [
-        (entry.my_reaction.as_deref(), "Your reaction"),
-        (entry.peer_reaction.as_deref(), "Their reaction"),
-    ] {
-        if let Some(index) = REACTIONS
-            .iter()
-            .position(|(emoji, _)| Some(*emoji) == reaction)
-        {
-            let name = format!("{label} · {}", REACTIONS[index].1);
-            ui.add(reaction_image(icons, index, 22.0).alt_text(&name))
-                .on_hover_text(name);
+    ui.separator();
+    let mut expanded = ui.data(|data| data.get_temp::<bool>(id).unwrap_or(false));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().button_padding = vec2(3.0, 3.0);
+        for index in 0..6 {
+            reaction_button(ui, entry, icons, index, action);
         }
+        if theme::icon_button(ui, Icon::Emoji, "Choose any reaction", 29.0, expanded).clicked() {
+            expanded = !expanded;
+            ui.data_mut(|data| data.insert_temp(id, expanded));
+        }
+    });
+    if expanded
+        && let Some(symbol) = emoji::picker(ui, id.with("emoji"), entry.my_reaction.as_deref())
+    {
+        *action = Some(MessageAction::React(entry.row, symbol));
+        ui.close();
     }
-    let button = theme::action(ui, "React", false);
-    if button.clicked() {
-        ui.data_mut(|data| data.remove::<bool>(button.id));
-    }
-    egui::Popup::menu(&button)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
-            let mut expanded =
-                ui.data_mut(|data| data.get_temp::<bool>(button.id).unwrap_or(false));
-            ui.horizontal(|ui| {
-                for index in 0..6 {
-                    reaction_button(ui, entry, icons, index, action);
-                }
-                if ui
-                    .add(theme::button("+"))
-                    .on_hover_text("More reactions")
-                    .clicked()
-                {
-                    expanded = !expanded;
-                    ui.data_mut(|data| data.insert_temp(button.id, expanded));
-                }
-            });
-            if expanded {
-                ui.separator();
-                for first in (6..REACTIONS.len()).step_by(6) {
-                    ui.horizontal(|ui| {
-                        for index in first..(first + 6).min(REACTIONS.len()) {
-                            reaction_button(ui, entry, icons, index, action);
-                        }
-                    });
-                }
-            }
-        });
 }
 
 fn reaction_button(
@@ -911,4 +1227,33 @@ fn reaction_image(icons: &TextureHandle, index: usize, size: f32) -> egui::Image
     let center = egui::pos2(COLUMNS[index % 6] / 1536.0, ROWS[index / 6] / 1024.0);
     let uv = Rect::from_center_size(center, vec2(230.0 / 1536.0, 230.0 / 1024.0));
     egui::Image::new((icons.id(), vec2(size, size))).uv(uv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_shortcut_leaves_plain_enter_available_to_the_editor() {
+        let enter = |modifiers, repeat| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        let plain = enter(egui::Modifiers::NONE, false);
+        let shifted = enter(egui::Modifiers::ALT | egui::Modifiers::SHIFT, false);
+        let mut input = egui::InputState::default();
+        input.events.extend([
+            plain.clone(),
+            shifted.clone(),
+            enter(egui::Modifiers::ALT, false),
+        ]);
+        assert!(take_send_shortcut(&mut input));
+        assert_eq!(input.events, [plain, shifted]);
+        input.events = vec![enter(egui::Modifiers::ALT, true)];
+        assert!(!take_send_shortcut(&mut input));
+        assert!(input.events.is_empty());
+    }
 }

@@ -293,9 +293,19 @@ fn smooth(points: &[Pos2]) -> Vec<Pos2> {
 }
 
 pub fn network_map(ui: &mut Ui, status: &LanStatus, reachable: usize) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 197.0), Sense::hover());
-    let middle = rect.center() - vec2(0.0, 4.0);
-    let radius = rect.width().min(rect.height()) / 2.0 - 28.0;
+    let width = ui.available_width();
+    let side_label_width = ["Direct IP", "Peers"]
+        .into_iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap(label.into(), theme::font(11.0, false), INK)
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    let radius = (width / 2.0 - side_label_width - 14.0).clamp(0.0, 65.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 2.0 * radius + 43.0), Sense::hover());
+    let middle = rect.center();
     let p = ui.painter();
     p.circle_filled(middle, radius, Color32::from_rgb(50, 56, 102));
     for ring in [0.25, 0.5, 0.75, 1.0] {
@@ -340,9 +350,10 @@ pub fn network_map(ui: &mut Ui, status: &LanStatus, reachable: usize) {
         Color32::from_rgba_unmultiplied(115, 126, 242, 47),
         Stroke::new(1.5_f32, Color32::from_rgb(129, 140, 246)),
     ));
-    p.circle_filled(middle, 17.0, WELL);
-    p.circle_stroke(middle, 17.0, Stroke::new(1.0_f32, LINE));
-    theme::draw_icon(p, middle, 17.0, Icon::Devices, LAVENDER);
+    let hub = (radius * 0.32).min(17.0);
+    p.circle_filled(middle, hub, WELL);
+    p.circle_stroke(middle, hub, Stroke::new(1.0_f32, LINE));
+    theme::draw_icon(p, middle, hub, Icon::Devices, LAVENDER);
     for ((axis, label, active), point) in axes.into_iter().zip(corners) {
         let edge = middle + axis * (radius + 12.0);
         let alignment = if axis.x == -1.0 {
@@ -367,21 +378,19 @@ pub fn network_map(ui: &mut Ui, status: &LanStatus, reachable: usize) {
         1 => "1 paired device reachable".into(),
         count => format!("{count} paired devices reachable"),
     };
-    let at = pos2(rect.center().x, rect.bottom() - 4.0);
-    theme::caption(
-        p,
-        at,
-        Align2::CENTER_BOTTOM,
-        &reachable_label,
-        11.0,
-        if reachable > 0 { GREEN } else { QUIET },
-    );
+    ui.vertical_centered(|ui| {
+        ui.label(theme::text(
+            reachable_label,
+            11.0,
+            if reachable > 0 { GREEN } else { QUIET },
+        ));
+    });
 }
 
 pub fn lockup(ui: &mut Ui, status: &str) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
         theme::draw_icon(ui.painter(), rect.center(), 13.0, Icon::Lock, ACCENT);
-        ui.label(theme::text(status, 11.5, MUTED));
+        ui.add(egui::Label::new(theme::text(status, 11.5, MUTED)).wrap());
     });
 }

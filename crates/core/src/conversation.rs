@@ -1,7 +1,9 @@
 use std::{
+    collections::HashSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use aes_siv::{KeyInit, siv::Aes256Siv};
@@ -18,13 +20,16 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    ConversationContent, ConversationEntry, ConversationSummary, Kind, Peer, REACTIONS,
-    TransferState, wire::Header,
+    ConversationContent, ConversationEntry, ConversationSummary, EMOJI_CATALOG, Kind, Peer,
+    REACTIONS, TransferState, wire::Header,
 };
+
+pub(crate) mod backup;
 
 const ARCHIVE_FORMAT: &[u8] = b"N4TSUCLIP conversation archive v1";
 const ARCHIVE_DIRECTORY: &str = "conversations";
 const UPDATE_BATCH: usize = 24;
+const SEND_UPDATE_BATCH: usize = 20;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Update {
@@ -33,6 +38,9 @@ pub(crate) struct Update {
     revision: i64,
     seen: bool,
     reaction: Option<String>,
+    // Older clients still acknowledge updates with reactions outside the original palette.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unicode_reaction: Option<String>,
 }
 
 struct ConversationKey {
@@ -179,11 +187,19 @@ pub(crate) fn messages(
         return Ok(Vec::new());
     };
     let mut statement = conn.prepare(
-        "SELECT a.row, a.id, a.direction, a.kind, CASE WHEN a.kind=3 THEN CAST(a.payload AS TEXT) END,
+        "WITH page AS (
+            SELECT coalesce(message_group, id) AS message_id, direction, message_group IS NOT NULL AS grouped
+            FROM activity WHERE conversation_id=?1 GROUP BY 1, 2, 3
+            ORDER BY 1 DESC, 2 DESC, 3 DESC LIMIT ?2
+         )
+         SELECT a.row, a.id, a.direction, a.kind, CASE WHEN a.kind=3 THEN CAST(a.payload AS TEXT) END,
             a.preview, a.payload_size, a.state, a.last_error,
-            coalesce(s.dispatched, 0), coalesce(s.seen, 0), s.my_reaction, s.peer_reaction
-         FROM activity_payloads a LEFT JOIN conversation_status s ON s.message_row=a.row
-         WHERE a.conversation_id=?1 ORDER BY a.id DESC, a.row DESC LIMIT ?2",
+            coalesce(s.dispatched, 0), coalesce(s.seen, 0), s.my_reaction, s.peer_reaction, a.message_group
+         FROM page JOIN activity_payloads a ON a.conversation_id=?1
+            AND coalesce(a.message_group, a.id)=page.message_id AND a.direction=page.direction
+            AND (a.message_group IS NOT NULL)=page.grouped
+         LEFT JOIN conversation_status s ON s.message_row=a.row
+         ORDER BY page.message_id, page.direction, page.grouped, a.id, a.row",
     )?;
     let mut entries = Vec::new();
     let mut rows = statement.query(params![id, limit as i64])?;
@@ -192,6 +208,7 @@ pub(crate) fn messages(
         let seen = row.get(10)?;
         entries.push(ConversationEntry {
             row: row.get(0)?,
+            message_group: crate::store::optional_uuid(row, 13)?,
             outgoing,
             content: content(row)?,
             at: message_time(crate::store::parse(row, 1)?)?,
@@ -206,7 +223,6 @@ pub(crate) fn messages(
             peer_reaction: row.get(12)?,
         });
     }
-    entries.reverse();
     Ok(entries)
 }
 
@@ -286,8 +302,18 @@ pub(crate) fn mark_seen(conn: &Connection, rows: &[i64]) -> Result<bool> {
     Ok(changed)
 }
 
-fn valid_reaction(emoji: &str) -> bool {
+fn original_reaction(emoji: &str) -> bool {
     REACTIONS.iter().any(|(symbol, _)| *symbol == emoji)
+}
+
+fn valid_reaction(emoji: &str) -> bool {
+    static EMOJI: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+        EMOJI_CATALOG
+            .lines()
+            .filter_map(|entry| entry.split_once('\t').map(|(value, _)| value))
+            .collect()
+    });
+    original_reaction(emoji) || EMOJI.contains(emoji)
 }
 
 pub(crate) fn react(conn: &Connection, row: i64, emoji: &str) -> Result<()> {
@@ -316,13 +342,21 @@ pub(crate) fn pending_updates(conn: &Connection, peer: &Peer) -> Result<Vec<Upda
          ORDER BY a.row LIMIT ?2",
     )?;
     Ok(statement
-        .query_map(params![id, UPDATE_BATCH as i64], |row| {
+        .query_map(params![id, SEND_UPDATE_BATCH as i64], |row| {
             let outgoing = row.get::<_, u8>(1)? == 2;
+            let reaction: Option<String> = row.get(3)?;
+            let (reaction, unicode_reaction) = if reaction.as_deref().is_none_or(original_reaction)
+            {
+                (reaction, None)
+            } else {
+                (None, reaction)
+            };
             Ok(Update {
                 id: crate::store::parse(row, 0)?,
                 outgoing,
                 seen: !outgoing && row.get::<_, bool>(2)?,
-                reaction: row.get(3)?,
+                reaction,
+                unicode_reaction,
                 revision: row.get(4)?,
             })
         })?
@@ -375,7 +409,12 @@ pub(crate) fn receive_updates(conn: &Connection, peer: &Peer, updates: &[Update]
             update.id.get_version_num() == 7
                 && update.revision > 0
                 && (!update.seen || !update.outgoing)
-                && update.reaction.as_deref().is_none_or(valid_reaction),
+                && update.reaction.as_deref().is_none_or(original_reaction)
+                && (update.reaction.is_none() || update.unicode_reaction.is_none())
+                && update
+                    .unicode_reaction
+                    .as_deref()
+                    .is_none_or(valid_reaction),
             "Invalid conversation update"
         );
         changed |= statement.execute(params![
@@ -383,7 +422,10 @@ pub(crate) fn receive_updates(conn: &Connection, peer: &Peer, updates: &[Update]
             update.id.to_string(),
             if update.outgoing { 1 } else { 2 },
             update.seen,
-            update.reaction,
+            update
+                .reaction
+                .as_ref()
+                .or(update.unicode_reaction.as_ref()),
             update.revision,
         ])? != 0;
     }

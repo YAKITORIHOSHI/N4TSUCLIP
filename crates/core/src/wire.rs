@@ -28,6 +28,8 @@ pub(crate) struct Header {
     pub digest: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_group: Option<Uuid>,
 }
 
 impl Header {
@@ -45,6 +47,12 @@ impl Header {
                 _ => self.file_name.is_none(),
             },
             "Invalid transfer file name"
+        );
+        ensure!(
+            self.message_group.is_none_or(|id| {
+                self.kind.is_conversation() && id.get_version_num() == 7 && id != self.id
+            }),
+            "Invalid conversation message group"
         );
         Ok(())
     }

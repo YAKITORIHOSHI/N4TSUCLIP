@@ -320,6 +320,8 @@ pub enum Icon {
     Power,
     Lock,
     Search,
+    Emoji,
+    More,
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, size: f32, selected: bool) -> Response {
@@ -556,6 +558,23 @@ pub fn draw_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: 
                 (16.0, 11.0),
             ]);
             dot(12.0, 15.5, 1.1);
+        }
+        Icon::Emoji => {
+            circle(12.0, 12.0, 8.5);
+            dot(9.0, 10.0, 1.0);
+            dot(15.0, 10.0, 1.0);
+            path(&[
+                (8.5, 14.0),
+                (10.0, 15.5),
+                (12.0, 16.0),
+                (14.0, 15.5),
+                (15.5, 14.0),
+            ]);
+        }
+        Icon::More => {
+            for y in [6.0, 12.0, 18.0] {
+                dot(12.0, y, 1.6);
+            }
         }
         Icon::Search => {
             circle(10.0, 10.0, 5.5);

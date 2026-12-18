@@ -9,10 +9,13 @@ val mobileAssetsDir = layout.buildDirectory.dir("generated/sharedRes")
 val buildRust = tasks.register<Exec>("buildRust") {
     inputs.files(
         repository.resolve("Cargo.toml"), repository.resolve("Cargo.lock"),
+        repository.resolve("supabase/.env.local"),
         rootProject.file("build-native.sh"),
         fileTree(repository.resolve("crates/android")),
         fileTree(repository.resolve("crates/core")),
     )
+    inputs.property("supabaseUrl", providers.environmentVariable("N4TSUCLIP_SUPABASE_URL").orElse(""))
+    inputs.property("supabasePublishableKey", providers.environmentVariable("N4TSUCLIP_SUPABASE_PUBLISHABLE_KEY").orElse(""))
     outputs.dir(nativeLibraries)
     commandLine("bash", rootProject.file("build-native.sh"), nativeLibraries.get().asFile)
 }
@@ -43,8 +46,8 @@ android {
         applicationId = "com.n4tsu.clip"
         minSdk = 24
         targetSdk = 37
-        versionCode = 107
-        versionName = "0.1.7"
+        versionCode = 108
+        versionName = "0.1.8"
         ndk.abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86_64"))
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
