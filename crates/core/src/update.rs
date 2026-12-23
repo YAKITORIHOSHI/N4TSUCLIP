@@ -91,7 +91,7 @@ impl Source {
         Self::with(LATEST.into(), DOWNLOADS.into(), true)
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     fn rehearsal(base: &str) -> Result<Self> {
         ensure!(
             base.starts_with("http://127.0.0.1:"),
