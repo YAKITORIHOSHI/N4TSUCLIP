@@ -29,6 +29,7 @@ pub struct PanelRequest {
 pub enum Status {
     /// The desktop may be asking the user.
     Waiting,
+    #[cfg_attr(target_os = "macos", expect(dead_code))]
     Ready(String),
     /// The user said no when the desktop asked.
     Declined,
@@ -38,6 +39,7 @@ pub enum Status {
 #[derive(Clone)]
 struct Reporter {
     status: Arc<Mutex<Status>>,
+    #[cfg_attr(target_os = "macos", expect(dead_code))]
     events: mpsc::Sender<DesktopEvent>,
     ctx: egui::Context,
 }
@@ -48,6 +50,7 @@ impl Reporter {
         self.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
+    #[cfg_attr(target_os = "macos", expect(dead_code))]
     fn pressed(&self, request: PanelRequest) {
         signal(&self.events, &self.ctx, DesktopEvent::Panel(request));
     }

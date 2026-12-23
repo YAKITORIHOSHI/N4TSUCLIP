@@ -91,12 +91,14 @@ if (-not $typed) { throw 'The kaomoji did not reach Notepad' }
 if (-not $stayed) { throw 'The panel closed after a kaomoji' }
 
 # A held shortcut leaves no letters in the search, also when the main window is in front.
-[Desk]::Press($Escape)
-Wait-Panel $false 'Escape after a kaomoji'
+[Desk]::Press($Win, 0x56)
+Wait-Panel $false 'Win+V after a kaomoji'
 Start-Process (Resolve-Path $Executable) -ArgumentList "--data-dir `"$data`" --port 47990" -Wait
 Start-Sleep -Seconds 3
 [Desk]::Hold($Win, 0x56, 1200)
 Wait-Panel $true 'Win+V held over the main window'
+[Desk]::Press($Ctrl, 0x32)
+Start-Sleep -Seconds 1
 [Desk]::Press(0x51)
 Save-Screen "5-held"
 [Desk]::Press($Ctrl, 0x41)
