@@ -3010,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "n4tsuclip"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "n4tsuclip-android"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "image",
@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "n4tsuclip-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes-siv",
  "anyhow",

@@ -126,7 +126,7 @@ impl ClipboardAgent {
                     signal(&ui, &ctx, DesktopEvent::Open);
                 }
                 if std::fs::remove_file(&open_panel).is_ok() {
-                    signal(&ui, &ctx, DesktopEvent::Panel(hotkey::request()));
+                    hotkey::open(ui.clone(), ctx.clone());
                 }
                 if state.backend.is_none() && Instant::now() >= next_init {
                     match SystemClipboard::new(received.clone()) {

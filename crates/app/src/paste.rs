@@ -326,6 +326,17 @@ mod platform {
                 .map(|&window| Target(window as isize))
         }
 
+        /// The modifier keys that are down, as far as X11 sees them.
+        pub fn modifiers(&self) -> u16 {
+            let keys =
+                KeyButMask::SHIFT | KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4;
+            self.connection
+                .query_pointer(self.root)
+                .ok()
+                .and_then(|request| request.reply().ok())
+                .map_or(0, |pointer| u16::from(pointer.mask & keys))
+        }
+
         fn work_area(&self) -> Option<[i32; 4]> {
             let desktop = self
                 .numbers(self.root, "_NET_CURRENT_DESKTOP")

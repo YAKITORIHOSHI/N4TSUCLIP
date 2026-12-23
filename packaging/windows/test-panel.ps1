@@ -16,6 +16,13 @@ public static class Desk {
         Array.Reverse(keys);
         foreach (byte key in keys) { keybd_event(key, 0, 2, UIntPtr.Zero); Thread.Sleep(40); }
     }
+    public static void Hold(byte modifier, byte key, int milliseconds) {
+        keybd_event(modifier, 0, 0, UIntPtr.Zero);
+        for (int held = 0; held < milliseconds; held += 40) { keybd_event(key, 0, 0, UIntPtr.Zero); Thread.Sleep(40); }
+        keybd_event(key, 0, 2, UIntPtr.Zero);
+        Thread.Sleep(40);
+        keybd_event(modifier, 0, 2, UIntPtr.Zero);
+    }
     public static bool PanelShown() {
         IntPtr window = FindWindow(null, "N4TSUCLIP quick panel");
         return window != IntPtr.Zero && IsWindowVisible(window);
@@ -82,6 +89,22 @@ $typed = Get-Clipboard -Raw
 Write-Host "Typed into Notepad: $typed"
 if (-not $typed) { throw 'The kaomoji did not reach Notepad' }
 if (-not $stayed) { throw 'The panel closed after a kaomoji' }
+
+# A held shortcut leaves no letters in the search, also when the main window is in front.
+[Desk]::Press($Escape)
+Wait-Panel $false 'Escape after a kaomoji'
+Start-Process (Resolve-Path $Executable) -ArgumentList "--data-dir `"$data`" --port 47990" -Wait
+Start-Sleep -Seconds 3
+[Desk]::Hold($Win, 0x56, 1200)
+Wait-Panel $true 'Win+V held over the main window'
+[Desk]::Press(0x51)
+Save-Screen "5-held"
+[Desk]::Press($Ctrl, 0x41)
+[Desk]::Press($Ctrl, 0x43)
+Start-Sleep -Seconds 1
+$search = Get-Clipboard -Raw
+Write-Host "Search after a held shortcut: $search"
+if ($search -ne 'q') { throw 'The held shortcut typed into the search' }
 
 Stop-Process $app
 Start-Sleep -Seconds 1

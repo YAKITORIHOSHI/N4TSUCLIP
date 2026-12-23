@@ -243,9 +243,10 @@ mod platform {
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
+            mpsc,
         },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use anyhow::{Context as _, Result, bail};
@@ -253,7 +254,8 @@ mod platform {
     use futures_channel::oneshot;
     use futures_util::{
         StreamExt as _,
-        future::{Either, select},
+        future::{self, Either},
+        stream::select,
     };
     use x11rb::{
         connection::Connection as _,
@@ -274,6 +276,17 @@ mod platform {
 
     const LETTER_Z: u32 = 0x7a;
     const SHORTCUT_ID: &str = "quick-panel";
+    /// A held shortcut starts to repeat within this time on the usual desktop settings.
+    const REPEATS_WITHIN: Duration = Duration::from_millis(600);
+    /// The letter comes up just after its modifier when both are let go together.
+    const LETTER_FOLLOWS: Duration = Duration::from_millis(80);
+
+    #[derive(Clone, Copy)]
+    pub enum Keys {
+        Pressed,
+        Released,
+    }
+
     pub enum Listener {
         X11 {
             display: Arc<Display>,
@@ -425,18 +438,22 @@ mod platform {
         let mut grabbed = None;
         follow_window(display, &mut grabbed);
         let mut held = None;
+        let mut released = false;
         loop {
             let event = match held {
                 None => display.connection.wait_for_event()?,
                 Some(key) => match display.connection.poll_for_event()? {
                     Some(event) => event,
+                    // The last repeats of a held key can wait behind the news that it is up.
+                    None if released => {
+                        (held, released) = (None, false);
+                        continue;
+                    }
                     None => {
                         // The release goes missing when the panel closes under the held key.
                         thread::sleep(Duration::from_millis(12));
                         let keys = display.connection.query_keymap()?.reply()?.keys;
-                        if keys[usize::from(key / 8)] & (1u8 << (key % 8)) == 0 {
-                            held = None;
-                        }
+                        released = keys[usize::from(key / 8)] & (1u8 << (key % 8)) == 0;
                         continue;
                     }
                 },
@@ -484,7 +501,12 @@ mod platform {
         let _ = ashpd::register_host_app(APP_ID.try_into()?).await;
         let portal = GlobalShortcuts::new().await?;
         let session = portal.create_session().await?;
-        let mut activated = std::pin::pin!(portal.receive_activated().await?);
+        let pressed = portal.receive_activated().await?;
+        let released = portal.receive_deactivated().await?;
+        let mut keys = std::pin::pin!(select(
+            pressed.map(|event| (event.shortcut_id() == SHORTCUT_ID, Keys::Pressed)),
+            released.map(|event| (event.shortcut_id() == SHORTCUT_ID, Keys::Released)),
+        ));
         let shortcut = NewShortcut::new(SHORTCUT_ID, "Open the N4TSUCLIP quick panel")
             .preferred_trigger("LOGO+z");
         let bound = portal
@@ -499,13 +521,26 @@ mod platform {
             .trigger_description()
             .to_owned();
         reporter.set(Status::Ready(readable(&trigger)));
+        let (sender, presses) = mpsc::channel();
+        let opener = reporter.clone();
+        thread::Builder::new()
+            .name("n4tsuclip-panel-request".into())
+            .spawn(move || {
+                while let Ok(key) = presses.recv() {
+                    if matches!(key, Keys::Pressed) {
+                        let request = request();
+                        wait_for_release(&presses, REPEATS_WITHIN);
+                        opener.pressed(request);
+                    }
+                }
+            })?;
         let mut stopped = stopped;
         loop {
-            match select(activated.next(), stopped).await {
-                Either::Left((Some(event), waiting)) => {
+            match future::select(keys.next(), stopped).await {
+                Either::Left((Some((ours, key)), waiting)) => {
                     stopped = waiting;
-                    if event.shortcut_id() == SHORTCUT_ID {
-                        reporter.pressed(request());
+                    if ours {
+                        sender.send(key)?;
                     }
                 }
                 Either::Left((None, _)) => bail!("The desktop stopped sending shortcuts"),
@@ -515,6 +550,55 @@ mod platform {
                 }
             }
         }
+    }
+
+    /// Waits until the shortcut is let go. GNOME keeps the release of its shortcuts to itself, so
+    /// a window that gets the keyboard before then sees a letter that never comes up again.
+    fn wait_for_release(keys: &mpsc::Receiver<Keys>, repeats_within: Duration) {
+        let display = Display::open().ok();
+        until_released(keys, repeats_within, || {
+            display.as_ref().map_or(0, Display::modifiers)
+        });
+    }
+
+    /// GNOME reports no release when the modifier comes up before the letter. X11 shows that
+    /// modifier while an X11 window has the keyboard. Otherwise the repeats have to stop.
+    pub fn until_released(
+        keys: &mpsc::Receiver<Keys>,
+        repeats_within: Duration,
+        mut modifiers: impl FnMut() -> u16,
+    ) {
+        let mut seen = 0;
+        let mut pressed = Instant::now();
+        while pressed.elapsed() < repeats_within {
+            let down = modifiers();
+            if seen & !down != 0 {
+                thread::sleep(LETTER_FOLLOWS);
+                return;
+            }
+            seen |= down;
+            match keys.recv_timeout(Duration::from_millis(10)) {
+                Ok(Keys::Pressed) => pressed = Instant::now(),
+                Ok(Keys::Released) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    /// Opens the panel for a shortcut that the user made in the desktop's own settings.
+    pub fn open_when_released(open: impl FnOnce(PanelRequest) + Send + 'static) {
+        /// These shortcuts report nothing, so this covers a normal press.
+        const NORMAL_PRESS: Duration = Duration::from_millis(250);
+
+        let request = request();
+        if !on_wayland() {
+            return open(request);
+        }
+        thread::spawn(move || {
+            let (_unused, keys) = mpsc::channel();
+            wait_for_release(&keys, NORMAL_PRESS);
+            open(request);
+        });
     }
 
     /// GNOME describes a shortcut as “Press <Super>z”.
@@ -553,6 +637,15 @@ mod platform {
     }
 }
 
+/// Opens the panel for `n4tsuclip --panel` while the app runs.
+pub fn open(events: mpsc::Sender<DesktopEvent>, ctx: egui::Context) {
+    let open = move |request| signal(&events, &ctx, DesktopEvent::Panel(request));
+    #[cfg(target_os = "linux")]
+    platform::open_when_released(open);
+    #[cfg(not(target_os = "linux"))]
+    open(request());
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     #[test]
@@ -565,6 +658,57 @@ mod tests {
         ] {
             assert_eq!(super::platform::readable(trigger), shown);
         }
+    }
+
+    #[test]
+    fn waits_until_the_shortcut_is_let_go() {
+        use super::platform::{Keys, until_released};
+        use std::{
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        const SUPER: u16 = 1 << 6;
+        let ms = Duration::from_millis;
+        let waited = |events: &'static [(u64, Keys)], modifiers: fn(Duration) -> u16| {
+            let (sender, keys) = mpsc::channel();
+            let started = Instant::now();
+            thread::spawn(move || {
+                for &(at, key) in events {
+                    thread::sleep(ms(at).saturating_sub(started.elapsed()));
+                    let _ = sender.send(key);
+                }
+                thread::sleep(ms(2000));
+            });
+            until_released(&keys, ms(300), || modifiers(started.elapsed()));
+            started.elapsed()
+        };
+
+        let tapped = waited(&[(60, Keys::Released)], |_| 0);
+        assert!(tapped >= ms(60) && tapped < ms(280), "{tapped:?}");
+        let held = waited(
+            &[
+                (200, Keys::Pressed),
+                (400, Keys::Pressed),
+                (600, Keys::Released),
+            ],
+            |_| SUPER,
+        );
+        assert!(held >= ms(600), "{held:?}");
+        let modifier_first = waited(&[], |at| {
+            if at < Duration::from_millis(50) {
+                SUPER
+            } else {
+                0
+            }
+        });
+        assert!(
+            modifier_first >= ms(50) && modifier_first < ms(280),
+            "{modifier_first:?}"
+        );
+        let unreported = waited(&[], |_| 0);
+        assert!(unreported >= ms(300), "{unreported:?}");
     }
 }
 
