@@ -93,6 +93,8 @@ struct Link {
     seen: Option<Instant>,
     /// The last heartbeat the peer opened itself and offered to collect items with.
     pulled: Option<Instant>,
+    /// When the peer last came back after being out of reach.
+    returned: Option<Instant>,
     answered: Option<Instant>,
     dialed: Option<Instant>,
     misses: u32,
@@ -105,6 +107,7 @@ impl Link {
             address,
             seen: None,
             pulled: None,
+            returned: None,
             answered: None,
             dialed: None,
             misses: 0,
@@ -816,7 +819,16 @@ impl Inner {
     /// Hands queued items to a peer that connected here, for networks where this device cannot
     /// open a connection to it.
     async fn offer_items(&self, channel: &mut Channel, peer: &Peer) -> Result<()> {
-        let Some(_claim) = Claim::new(&self.sending, peer.device.id) else {
+        // A call to an address the peer just left can hold the claim for a few seconds.
+        let mut claim = Claim::new(&self.sending, peer.device.id);
+        for _ in 0..20 {
+            if claim.is_some() {
+                break;
+            }
+            time::sleep(Duration::from_millis(200)).await;
+            claim = Claim::new(&self.sending, peer.device.id);
+        }
+        let Some(_claim) = claim else {
             return Ok(());
         };
         for _ in 0..MAX_PULLED {
@@ -1230,16 +1242,30 @@ impl Inner {
                     let Some(claim) = Claim::new(&inner.sending, delivery.peer) else {
                         return;
                     };
-                    match inner.deliver(&delivery).await {
-                        Ok(()) => {
-                            drop(claim);
-                            inner.wake.notify_one();
-                        }
-                        Err(error) => inner.postpone(&delivery, &error),
+                    let started = Instant::now();
+                    let result = inner.deliver(&delivery).await;
+                    if let Err(error) = &result {
+                        inner.postpone(&delivery, error);
+                    }
+                    drop(claim);
+                    // The peer may have come back while this attempt still called its old address.
+                    if result.is_ok() || inner.returned_since(&delivery, started) {
+                        inner.wake.notify_one();
                     }
                 });
             }
         }
+    }
+
+    fn returned_since(&self, delivery: &Outgoing, started: Instant) -> bool {
+        let returned = self
+            .links
+            .lock()
+            .expect("peer links")
+            .get(&delivery.peer)
+            .and_then(|link| link.returned)
+            .is_some_and(|at| at > started);
+        returned && self.store.retry_connections(Some(delivery.peer)).is_ok()
     }
 
     fn postpone(&self, delivery: &Outgoing, error: &anyhow::Error) {
@@ -1368,6 +1394,9 @@ impl Inner {
             let returned = !link.reachable();
             link.address = address;
             link.seen = Some(Instant::now());
+            if returned {
+                link.returned = link.seen;
+            }
             returned
         };
         // Deliver what waited for this device instead of sitting out the retry delay.

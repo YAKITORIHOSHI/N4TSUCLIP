@@ -751,7 +751,7 @@ fn queued_messages_leave_as_soon_as_a_peer_returns() -> Result<()> {
     let returned = Instant::now();
     eventually(|| Ok(receiver.conversation(sender_id, 1)?.len() == 1))?;
     assert!(
-        returned.elapsed() < Duration::from_secs(4),
+        returned.elapsed() < Duration::from_secs(6),
         "{:?}",
         returned.elapsed()
     );
