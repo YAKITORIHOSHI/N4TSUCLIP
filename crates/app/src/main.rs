@@ -5,6 +5,7 @@ mod clipboard;
 mod dashboard;
 mod desktop;
 mod theme;
+mod update;
 mod vault;
 
 use std::{path::PathBuf, sync::Arc};
@@ -22,16 +23,27 @@ struct Options {
     port: u16,
     background: bool,
     startup_args: Vec<String>,
+    /// The profile opens only after the user unlocks it.
+    needs_unlock: bool,
+    /// What the update helper reports when it opens the app again.
+    update_result: Option<std::result::Result<String, String>>,
+}
+
+enum Launch {
+    App(Options),
+    Update(PathBuf),
+    Done,
 }
 
 impl Options {
-    fn parse() -> Result<Option<Self>> {
+    fn parse() -> Result<Launch> {
         let project = ProjectDirs::from("com", "natsuki", APP_NAME)
             .context("Could not locate your application data directory")?;
         let mut directory = project.data_local_dir().to_path_buf();
         let mut port = DEFAULT_PORT;
         let mut background = false;
         let mut startup_args = Vec::new();
+        let mut update_result = None;
         let mut args = std::env::args_os().skip(1);
         while let Some(argument) = args.next() {
             match argument.to_str() {
@@ -52,18 +64,37 @@ impl Options {
                 }
                 Some("--help" | "-h") => {
                     println!(
-                        "N4TSUCLIP\n\nUsage: n4tsuclip [--background] [--port PORT] [--data-dir DIRECTORY]"
+                        "N4TSUCLIP\n\nUsage: n4tsuclip [--background] [--port PORT] [--data-dir DIRECTORY] [--version]"
                     );
-                    return Ok(None);
+                    return Ok(Launch::Done);
+                }
+                Some("--version") => {
+                    println!("{APP_NAME} {}", n4tsuclip_core::CURRENT_VERSION);
+                    return Ok(Launch::Done);
+                }
+                Some("--apply-update") => {
+                    let plan = args.next().context("--apply-update requires a plan")?;
+                    return Ok(Launch::Update(plan.into()));
+                }
+                Some(result @ ("--updated-to" | "--update-failed")) => {
+                    let value = args.next().context("Missing update result")?;
+                    let value = value.to_string_lossy().into_owned();
+                    update_result = Some(if result == "--updated-to" {
+                        Ok(value)
+                    } else {
+                        Err(value)
+                    });
                 }
                 _ => bail!("Unknown argument {}", argument.to_string_lossy()),
             }
         }
-        Ok(Some(Self {
+        Ok(Launch::App(Self {
             directory,
             port,
             background,
             startup_args,
+            needs_unlock: false,
+            update_result,
         }))
     }
 }
@@ -83,8 +114,10 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let Some(options) = Options::parse()? else {
-        return Ok(());
+    let options = match Options::parse()? {
+        Launch::App(options) => options,
+        Launch::Update(plan) => return update::apply(&plan),
+        Launch::Done => return Ok(()),
     };
     let Some(_lock) = desktop::instance_lock(&options.directory, options.background)? else {
         return Ok(());
@@ -175,6 +208,12 @@ fn open_store(options: &Options, key: &[u8; 32]) -> Result<Arc<Store>> {
 }
 
 fn start_app(ctx: &egui::Context, store: Arc<Store>, options: Options) -> Result<app::App> {
-    let lan = Lan::start(Arc::clone(&store), options.port, true)?;
+    // A port chosen on the command line is kept. The usual one can move when it is taken.
+    let start = if options.startup_args.iter().any(|value| value == "--port") {
+        Lan::start
+    } else {
+        Lan::start_near
+    };
+    let lan = start(Arc::clone(&store), options.port, true)?;
     app::App::new(ctx, store, lan, options)
 }

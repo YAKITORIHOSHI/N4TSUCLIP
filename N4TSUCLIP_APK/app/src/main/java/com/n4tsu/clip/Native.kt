@@ -33,6 +33,7 @@ internal object Native {
     external fun start(path: String, name: String, key: ByteArray, lanAllowed: Boolean): String
     external fun request(command: String): String
     external fun thumbnail(row: Long): ByteArray
+    external fun update(folder: String): String
 }
 
 internal suspend fun call(operation: String, vararg values: Pair<String, Any?>): JSONObject =
@@ -42,7 +43,7 @@ internal suspend fun call(operation: String, vararg values: Pair<String, Any?>):
         parseReply(Native.request(command.toString()))
     }
 
-private fun parseReply(reply: String): JSONObject = JSONObject(reply).also {
+internal fun parseReply(reply: String): JSONObject = JSONObject(reply).also {
     it.optionalString("error")?.let { message -> error(message) }
 }
 

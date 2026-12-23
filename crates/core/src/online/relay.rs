@@ -358,58 +358,88 @@ async fn receive(
     events: &broadcast::Sender<Event>,
     private: &[u8; 32],
 ) -> Result<()> {
+    let Some(known) = known_senders(store, session)? else {
+        return Ok(());
+    };
     let markers: Vec<Part> = read(api.rest(Method::GET, MAIL, session).query(&[
         ("recipient", format!("eq.{}", session.user.id)),
         ("target", format!("eq.{device}")),
+        ("device", known),
         ("part", "eq.-1".into()),
         ("receipt", "is.null".into()),
         ("order", "created_at.asc".into()),
-        ("limit", "8".into()),
+        ("limit", "24".into()),
     ]))
     .await?;
+    let mut result = Ok(());
     for marker in markers {
-        let from = marker.envelope;
-        let Some(peer) = store
-            .peer(from.device)?
-            .filter(|peer| peer.online == Some((from.recipient, from.owner)))
-        else {
-            continue;
-        };
-        let key = pairing_key(private, peer.public_key)?;
-        let (notice, bytes) = download(api, session, &marker, &key).await?;
-        let transfer = match notice {
-            Notice::Item { header } => {
-                validate_header(from, &header)?;
-                record_received(store, events, &peer, &header, bytes)?;
-                true
-            }
-            Notice::Updates { updates } => {
-                ensure!(bytes.is_empty(), "Unexpected Online status payload");
-                if store.receive_updates(&peer, &updates)? {
-                    let _ = events.send(Event::ConversationChanged);
-                }
-                false
-            }
-        };
-        if transfer {
-            send(
-                api.rest(Method::PATCH, MAIL, session)
-                    .query(&from.filters())
-                    .query(&[("part", "eq.-1")])
-                    .json(&json!({ "receipt": from.receipt(&key).to_hex().to_string() })),
-            )
-            .await?;
+        // One damaged message must not hold back the ones behind it.
+        let next = receive_marker(api, session, store, events, private, &marker).await;
+        result = result.and(next);
+    }
+    result
+}
+
+/// Limits a relay query to paired devices, so mail from others cannot fill the page.
+fn known_senders(store: &Store, session: &Session) -> Result<Option<String>> {
+    let ids: Vec<_> = store
+        .peers()?
+        .into_iter()
+        .filter(|peer| peer.online.is_some_and(|route| route.0 == session.user.id))
+        .map(|peer| peer.device.id.to_string())
+        .collect();
+    Ok((!ids.is_empty()).then(|| format!("in.({})", ids.join(","))))
+}
+
+async fn receive_marker(
+    api: &Api,
+    session: &Session,
+    store: &Store,
+    events: &broadcast::Sender<Event>,
+    private: &[u8; 32],
+    marker: &Part,
+) -> Result<()> {
+    let from = marker.envelope;
+    let Some(peer) = store
+        .peer(from.device)?
+        .filter(|peer| peer.online == Some((from.recipient, from.owner)))
+    else {
+        return Ok(());
+    };
+    let key = pairing_key(private, peer.public_key)?;
+    let (notice, bytes) = download(api, session, marker, &key).await?;
+    let transfer = match notice {
+        Notice::Item { header } => {
+            validate_header(from, &header)?;
+            record_received(store, events, &peer, &header, bytes)?;
+            true
         }
-        let cleanup = api
-            .rest(Method::DELETE, MAIL, session)
-            .query(&from.filters());
-        send(if transfer {
-            cleanup.query(&[("part", "gte.0")])
-        } else {
-            cleanup
-        })
+        Notice::Updates { updates } => {
+            ensure!(bytes.is_empty(), "Unexpected Online status payload");
+            if store.receive_updates(&peer, &updates)? {
+                let _ = events.send(Event::ConversationChanged);
+            }
+            false
+        }
+    };
+    if transfer {
+        send(
+            api.rest(Method::PATCH, MAIL, session)
+                .query(&from.filters())
+                .query(&[("part", "eq.-1")])
+                .json(&json!({ "receipt": from.receipt(&key).to_hex().to_string() })),
+        )
         .await?;
     }
+    let cleanup = api
+        .rest(Method::DELETE, MAIL, session)
+        .query(&from.filters());
+    send(if transfer {
+        cleanup.query(&[("part", "gte.0")])
+    } else {
+        cleanup
+    })
+    .await?;
     Ok(())
 }
 
@@ -538,6 +568,7 @@ pub(super) async fn tick(
             }
             Ok(false) => {}
             Err(error) => {
+                let refused = error.downcast_ref::<super::api::ApiError>().is_some();
                 let reason = if error
                     .downcast_ref::<super::api::ApiError>()
                     .is_some_and(|error| error.code == "42501")
@@ -546,37 +577,52 @@ pub(super) async fn tick(
                 } else {
                     error.to_string()
                 };
-                store.retry_later(&delivery, &reason)?;
+                store.retry_later(&delivery, &reason, refused)?;
             }
         }
     }
 
-    for peer in peers {
-        let Some((owner, recipient)) = peer.online else {
-            continue;
-        };
-        let updates = store.pending_updates(&peer)?;
-        if updates.is_empty() {
-            continue;
-        }
-        let notice = Notice::Updates { updates };
-        let hash = blake3::hash(&serde_json::to_vec(&notice)?);
-        let id = Uuid::from_bytes(*hash.as_bytes().first_chunk::<16>().expect("update ID"));
-        let envelope = Envelope {
-            owner,
-            device,
-            recipient,
-            target: peer.device.id,
-            message: id,
-        };
-        let key = pairing_key(&private, peer.public_key)?;
-        publish(api, session, envelope, &key, &notice, &[]).await?;
-        if let Notice::Updates { updates } = &notice {
-            store.acknowledge_updates(&peer, updates)?;
-        }
+    let mut outgoing_updates = Ok(());
+    for peer in &peers {
+        let next = publish_updates(api, session, device, store, peer, &private).await;
+        outgoing_updates = outgoing_updates.and(next);
     }
     incoming_removals
         .and(outgoing_removals)
         .and(incoming)
         .and(incoming_files)
+        .and(outgoing_updates)
+}
+
+async fn publish_updates(
+    api: &Api,
+    session: &Session,
+    device: Uuid,
+    store: &Store,
+    peer: &Peer,
+    private: &[u8; 32],
+) -> Result<()> {
+    let Some((owner, recipient)) = peer.online else {
+        return Ok(());
+    };
+    let updates = store.pending_updates(peer)?;
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let notice = Notice::Updates { updates };
+    let hash = blake3::hash(&serde_json::to_vec(&notice)?);
+    let id = Uuid::from_bytes(*hash.as_bytes().first_chunk::<16>().expect("update ID"));
+    let envelope = Envelope {
+        owner,
+        device,
+        recipient,
+        target: peer.device.id,
+        message: id,
+    };
+    let key = pairing_key(private, peer.public_key)?;
+    publish(api, session, envelope, &key, &notice, &[]).await?;
+    if let Notice::Updates { updates } = &notice {
+        store.acknowledge_updates(peer, updates)?;
+    }
+    Ok(())
 }

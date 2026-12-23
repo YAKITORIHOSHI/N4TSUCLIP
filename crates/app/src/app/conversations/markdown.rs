@@ -1,8 +1,8 @@
-use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _, path::Path};
+use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 
 use eframe::egui::{self, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use n4tsuclip_core::{ConversationEntry, MAX_TEXT_BYTES};
+use n4tsuclip_core::ConversationEntry;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -13,7 +13,6 @@ use crate::theme::{self, INK, LAVENDER};
 pub(in crate::app) struct Renderer {
     cache: CommonMarkCache,
     chat: BTreeMap<i64, Chat>,
-    document: Option<(i64, Option<String>)>,
 }
 
 enum Chat {
@@ -58,15 +57,8 @@ impl Renderer {
         }
     }
 
-    pub(in crate::app) fn document(&mut self, ui: &mut Ui, row: i64, text: &str) {
-        if self.document.as_ref().is_none_or(|(open, _)| *open != row) {
-            self.document = Some((row, color_emoji(text)));
-        }
-        let colored = self
-            .document
-            .as_ref()
-            .and_then(|(_, value)| value.as_deref());
-        render(ui, &mut self.cache, colored.unwrap_or(text));
+    pub(super) fn document(&mut self, ui: &mut Ui, text: &str) {
+        render(ui, &mut self.cache, text);
     }
 }
 
@@ -78,6 +70,9 @@ fn render(ui: &mut Ui, cache: &mut CommonMarkCache, text: &str) {
         style
             .text_styles
             .insert(egui::TextStyle::Body, theme::font(14.5, false));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, theme::code_font());
         style.url_in_tooltip = true;
         CommonMarkViewer::new()
             .explicit_image_uri_scheme(true)
@@ -92,7 +87,7 @@ fn render(ui: &mut Ui, cache: &mut CommonMarkCache, text: &str) {
     });
 }
 
-fn options() -> Options {
+pub(super) fn options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_STRIKETHROUGH
@@ -100,7 +95,7 @@ fn options() -> Options {
         | Options::ENABLE_DEFINITION_LIST
 }
 
-fn color_emoji(text: &str) -> Option<String> {
+pub(super) fn color_emoji(text: &str) -> Option<String> {
     if text.is_ascii() {
         return None;
     }
@@ -150,40 +145,13 @@ fn extension(name: &str) -> Option<&str> {
     Path::new(name).extension().and_then(|ext| ext.to_str())
 }
 
-pub(in crate::app) fn is_markdown(name: &str) -> bool {
+pub(super) fn is_markdown(name: &str) -> bool {
     extension(name)
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
 pub(super) fn is_previewable(name: &str) -> bool {
-    is_markdown(name) || extension(name).is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
-}
-
-pub(super) fn preview(data: &[u8]) -> String {
-    let bytes = &data[..data.len().min(MAX_TEXT_BYTES)];
-    let text = if bytes.starts_with(b"\xff\xfe") || bytes.starts_with(b"\xfe\xff") {
-        let little_endian = bytes[0] == 0xff;
-        let units = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| {
-                if little_endian {
-                    u16::from_le_bytes(pair)
-                } else {
-                    u16::from_be_bytes(pair)
-                }
-            })
-            .collect::<Vec<_>>();
-        Cow::Owned(String::from_utf16_lossy(&units))
-    } else {
-        String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
-    };
-    let mut text = text.into_owned();
-    if data.len() > bytes.len() {
-        text.push_str("\n\nPreview shows the first 1 MiB. Download the file to read the rest.");
-    }
-    text
+    extension(name).is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
 }
 
 #[cfg(test)]
@@ -192,7 +160,10 @@ mod tests {
 
     #[test]
     fn preview_decodes_utf16_and_keeps_emoji_inside_code_literal() {
-        assert_eq!(preview(b"\xff\xfe#\0 \0H\0i\0"), "# Hi");
+        assert_eq!(
+            n4tsuclip_core::preview_text(b"\xff\xfe#\0 \0H\0i\0"),
+            "# Hi"
+        );
         let markdown = "**Hi 👩🏽‍💻**\n\n`🫩` and [link 🫤](https://example.com)\n\n```\n😀\n```";
         let rendered = color_emoji(markdown).expect("color emoji in prose");
         assert!(

@@ -87,11 +87,17 @@ pub(crate) enum Request {
         updates: Option<Vec<Update>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         removals: Vec<Removal>,
+        /// The sender keeps the channel open to collect items it cannot be reached for.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pull: bool,
     },
     Transfer {
         from: Uuid,
         port: u16,
         header: Header,
+        /// The sender can continue a payload the receiver already holds part of.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume: bool,
     },
 }
 
@@ -100,10 +106,17 @@ pub(crate) enum Reply {
     Ready,
     Updated,
     UpdatedWithRemovals,
-    Pair { device: Device, port: u16 },
+    Pair {
+        device: Device,
+        port: u16,
+    },
     Decision(bool),
     SendData,
+    SendFrom(usize),
     Received,
+    /// Follows a heartbeat reply when the other device asked to pull queued items.
+    Offer(Header),
+    Nothing,
     Error(String),
 }
 

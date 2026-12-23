@@ -24,6 +24,9 @@ const OUTBOX_BYTES: usize = 128 * 1024 * 1024;
 const RETAIN_ROWS: usize = 250;
 const RETAIN_BYTES: usize = 160 * 1024 * 1024;
 const MESSAGE_PARTS: usize = 3;
+const RETAIN_ROUTES: usize = 6;
+/// Connection failures stop here, so a returning device is retried within seconds.
+const CONNECTION_ATTEMPTS: u32 = 2;
 pub(crate) const RETAIN_CHECKS: usize = 100;
 
 const SCHEMA: &str = "
@@ -38,7 +41,8 @@ CREATE TABLE IF NOT EXISTS settings (
     sync INTEGER NOT NULL DEFAULT 0,
     notifications INTEGER NOT NULL DEFAULT 1,
     close_to_tray INTEGER NOT NULL DEFAULT 1,
-    share_all INTEGER NOT NULL DEFAULT 0
+    share_all INTEGER NOT NULL DEFAULT 0,
+    auto_update INTEGER NOT NULL DEFAULT 1
 );
 INSERT OR IGNORE INTO settings (singleton) VALUES (1);
 CREATE TABLE IF NOT EXISTS peers (
@@ -52,6 +56,12 @@ CREATE TABLE IF NOT EXISTS peers (
     endpoint TEXT,
     online_owner TEXT,
     online_peer TEXT
+);
+CREATE TABLE IF NOT EXISTS peer_routes (
+    peer_id TEXT NOT NULL,
+    address TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (peer_id, address)
 );
 CREATE TABLE IF NOT EXISTS online_sessions (
     project TEXT PRIMARY KEY,
@@ -149,6 +159,16 @@ CREATE TABLE IF NOT EXISTS connection_checks (
     at INTEGER NOT NULL
 );";
 
+/// Binds ?2 to the Online account, or NULL for peers on the LAN route.
+const ELIGIBLE: &str = "WITH eligible AS (
+    SELECT a.row, a.peer_id, a.attempts, a.retry_at, a.kind, a.id, a.at FROM activity a
+    JOIN peers p ON p.id=a.peer_id CROSS JOIN settings s
+    WHERE a.state=1 AND p.online_owner IS ?2 AND (a.automatic=0 OR (s.sync AND (
+        (a.automatic=1 AND p.send_copies) OR (a.automatic=2 AND s.share_all))))
+    AND (a.conversation_id='' OR EXISTS(SELECT 1 FROM conversations c
+        WHERE c.id=a.conversation_id AND c.peer_id=p.id AND c.public_key=p.public_key))
+)";
+
 pub struct Store {
     connection: Mutex<Connection>,
     directory: PathBuf,
@@ -235,6 +255,16 @@ impl Store {
         if !has_share_all {
             connection.execute_batch(
                 "ALTER TABLE settings ADD COLUMN share_all INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        let has_auto_update: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('settings') WHERE name='auto_update')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_auto_update {
+            connection.execute_batch(
+                "ALTER TABLE settings ADD COLUMN auto_update INTEGER NOT NULL DEFAULT 1;",
             )?;
         }
         connection.execute_batch(
@@ -345,12 +375,13 @@ impl Store {
 
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
         self.db()?.execute(
-            "UPDATE settings SET sync=?1, notifications=?2, close_to_tray=?3, share_all=?4 WHERE singleton=1",
+            "UPDATE settings SET sync=?1, notifications=?2, close_to_tray=?3, share_all=?4, auto_update=?5 WHERE singleton=1",
             params![
                 settings.sync,
                 settings.notifications,
                 settings.close_to_tray,
                 settings.share_all,
+                settings.auto_update,
             ],
         )?;
         Ok(())
@@ -436,16 +467,47 @@ impl Store {
 
     pub(crate) fn note_address(&self, peer: &Peer, address: SocketAddr) -> Result<()> {
         if peer.address != address {
-            self.db()?.execute(
+            let mut db = self.db()?;
+            let tx = db.transaction()?;
+            let id = peer.device.id.to_string();
+            if tx.execute(
                 "UPDATE peers SET address=?1 WHERE id=?2 AND public_key=?3",
-                params![
-                    address.to_string(),
-                    peer.device.id.to_string(),
-                    peer.public_key
-                ],
-            )?;
+                params![address.to_string(), id, peer.public_key],
+            )? == 1
+            {
+                // Keep the address that worked before for when this device changes networks.
+                for (address, at) in [(peer.address, now() - 1), (address, now())] {
+                    if address.port() != 0 {
+                        tx.execute(
+                            "INSERT INTO peer_routes (peer_id, address, at) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(peer_id, address) DO UPDATE SET at=excluded.at",
+                            params![id, address.to_string(), at],
+                        )?;
+                    }
+                }
+                tx.execute(
+                    "DELETE FROM peer_routes WHERE peer_id=?1 AND address NOT IN (
+                        SELECT address FROM peer_routes WHERE peer_id=?1 ORDER BY at DESC, rowid DESC LIMIT ?2
+                    )",
+                    params![id, RETAIN_ROUTES as i64],
+                )?;
+            }
+            tx.commit()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn routes(&self, peer: Uuid) -> Result<Vec<SocketAddr>> {
+        let db = self.db()?;
+        let mut statement =
+            db.prepare("SELECT address FROM peer_routes WHERE peer_id=?1 ORDER BY at DESC")?;
+        let saved = statement
+            .query_map([peer.to_string()], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(saved
+            .iter()
+            .filter_map(|value| value.parse().ok())
+            .collect())
     }
 
     pub(crate) fn recent_checks(&self) -> Result<Vec<Check>> {
@@ -497,6 +559,7 @@ impl Store {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         tx.execute("DELETE FROM peers WHERE id=?1", [id.to_string()])?;
+        tx.execute("DELETE FROM peer_routes WHERE peer_id=?1", [id.to_string()])?;
         tx.execute(
             "UPDATE activity SET state=3, last_error=NULL WHERE state=1 AND peer_id=?1",
             [id.to_string()],
@@ -613,31 +676,39 @@ impl Store {
 
     pub(crate) fn due_for(&self, account: Option<Uuid>) -> Result<Vec<Outgoing>> {
         let conn = self.db()?;
-        let mut statement = conn.prepare(
-            "WITH eligible AS (
-                SELECT a.row, a.peer_id, a.attempts, a.retry_at, a.kind, a.id, a.at FROM activity a
-                JOIN peers p ON p.id=a.peer_id CROSS JOIN settings s
-                WHERE a.state=1 AND p.online_owner IS ?2 AND (a.automatic=0 OR (s.sync AND (
-                    (a.automatic=1 AND p.send_copies) OR (a.automatic=2 AND s.share_all))))
-                AND (a.conversation_id='' OR EXISTS(SELECT 1 FROM conversations c
-                    WHERE c.id=a.conversation_id AND c.peer_id=p.id AND c.public_key=p.public_key))
-            )
+        // An item the other device keeps refusing steps aside so later items can still go out.
+        let mut statement = conn.prepare(&format!(
+            "{ELIGIBLE}
             SELECT e.row, e.peer_id, e.attempts, e.kind, e.id FROM eligible e
             WHERE e.retry_at<=?1 AND (?2 IS NOT NULL OR
-                e.row = (SELECT min(prev.row) FROM eligible prev WHERE prev.peer_id=e.peer_id))
-            ORDER BY CASE WHEN ?2 IS NOT NULL THEN max(e.retry_at, e.at) ELSE 0 END, e.row LIMIT 4",
-        )?;
+                e.row = (SELECT min(prev.row) FROM eligible prev WHERE prev.peer_id=e.peer_id
+                    AND NOT (prev.attempts>{CONNECTION_ATTEMPTS} AND prev.retry_at>?1)))
+            ORDER BY CASE WHEN ?2 IS NOT NULL THEN max(e.retry_at, e.at) ELSE 0 END, e.row
+            LIMIT CASE WHEN ?2 IS NULL THEN 64 ELSE 4 END",
+        ))?;
         Ok(statement
-            .query_map(params![now(), account.map(|id| id.to_string())], |row| {
-                Ok(Outgoing {
-                    row: row.get(0)?,
-                    peer: parse(row, 1)?,
-                    attempts: row.get(2)?,
-                    kind: read_kind(row, 3)?,
-                    id: parse(row, 4)?,
-                })
-            })?
+            .query_map(
+                params![now(), account.map(|id| id.to_string())],
+                read_outgoing,
+            )?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The next item to hand over while this LAN peer holds a connection open.
+    pub(crate) fn next_for(&self, peer: Uuid) -> Result<Option<Outgoing>> {
+        let conn = self.db()?;
+        Ok(conn
+            .query_row(
+                &format!(
+                    "{ELIGIBLE}
+                    SELECT e.row, e.peer_id, e.attempts, e.kind, e.id FROM eligible e
+                    WHERE e.peer_id=?3 AND (e.retry_at<=?1 OR e.attempts<={CONNECTION_ATTEMPTS})
+                    ORDER BY e.row LIMIT 1"
+                ),
+                params![now(), None::<String>, peer.to_string()],
+                read_outgoing,
+            )
+            .optional()?)
     }
 
     pub(crate) fn outgoing_payload(&self, row: i64) -> Result<Option<(Header, Vec<u8>)>> {
@@ -699,11 +770,33 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn retry_later(&self, delivery: &Outgoing, error: &str) -> Result<()> {
-        let delay = (2_i64 << delivery.attempts.min(5)).min(60);
+    /// `refused` means the other side answered and declined, so waiting longer makes sense.
+    pub(crate) fn retry_later(
+        &self,
+        delivery: &Outgoing,
+        error: &str,
+        refused: bool,
+    ) -> Result<()> {
+        let limit = if refused { 5 } else { CONNECTION_ATTEMPTS };
+        let delay = (2_i64 << delivery.attempts.min(limit)).min(60);
+        let attempts = if refused {
+            delivery.attempts + 1
+        } else {
+            (delivery.attempts + 1).min(CONNECTION_ATTEMPTS.max(delivery.attempts))
+        };
         self.db()?.execute(
-            "UPDATE activity SET attempts=attempts+1, retry_at=?1, last_error=?2 WHERE row=?3 AND state=1",
-            params![now() + delay, error, delivery.row],
+            "UPDATE activity SET attempts=?4, retry_at=?1, last_error=?2 WHERE row=?3 AND state=1",
+            params![now() + delay, error, delivery.row, attempts],
+        )?;
+        Ok(())
+    }
+
+    /// Send right away what was only waiting for a connection, to one peer or to all of them.
+    pub(crate) fn retry_connections(&self, peer: Option<Uuid>) -> Result<()> {
+        self.db()?.execute(
+            "UPDATE activity SET retry_at=0 WHERE state=1 AND attempts<=?1 AND retry_at>0
+             AND (?2 IS NULL OR peer_id=?2)",
+            params![CONNECTION_ATTEMPTS, peer.map(|id| id.to_string())],
         )?;
         Ok(())
     }
@@ -1098,6 +1191,16 @@ pub(crate) fn optional_uuid(row: &Row<'_>, index: usize) -> rusqlite::Result<Opt
         .transpose()
 }
 
+fn read_outgoing(row: &Row<'_>) -> rusqlite::Result<Outgoing> {
+    Ok(Outgoing {
+        row: row.get(0)?,
+        peer: parse(row, 1)?,
+        attempts: row.get(2)?,
+        kind: read_kind(row, 3)?,
+        id: parse(row, 4)?,
+    })
+}
+
 pub(crate) fn read_kind(row: &Row<'_>, index: usize) -> rusqlite::Result<Kind> {
     match row.get(index)? {
         0 => Ok(Kind::Text),
@@ -1170,7 +1273,7 @@ enum SendMode {
 
 fn read_settings(db: &Connection) -> rusqlite::Result<Settings> {
     db.query_row(
-        "SELECT sync, notifications, close_to_tray, share_all FROM settings",
+        "SELECT sync, notifications, close_to_tray, share_all, auto_update FROM settings",
         [],
         |row| {
             Ok(Settings {
@@ -1178,6 +1281,7 @@ fn read_settings(db: &Connection) -> rusqlite::Result<Settings> {
                 notifications: row.get(1)?,
                 close_to_tray: row.get(2)?,
                 share_all: row.get(3)?,
+                auto_update: row.get(4)?,
             })
         },
     )

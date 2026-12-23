@@ -43,3 +43,25 @@ LAN pairing supports nearby devices and routed private networks. The [Online rou
 **Status** Accepted
 
 The Linux startup smoke test set a temporary XDG config directory. The startup library wrote to the default autostart folder, so the test entry was removed and Linux now writes its desktop entry atomically under the configured XDG location. Windows and macOS use the platform startup backends. [Desktop application autostart specification](https://specifications.freedesktop.org/autostart/latest/), [Desktop entry command quoting](https://specifications.freedesktop.org/desktop-entry/latest/exec-variables.html)
+
+## DEC-007 · Steady LAN connections
+
+**Date** 2026-12-23  
+**Status** Accepted
+
+A review of the transport found that one missed heartbeat marked a device offline, that a device behind a firewall or NAT never received messages, and that retries waited up to a minute after a device returned. Heartbeats now run separately for each peer and tolerate a missed one. After the heartbeat reply, the peer that opened the connection collects items queued for it, so one working direction is enough. Devices older than 0.2.0 ignore this step. A returning device, a changed network adapter, and a wake from sleep all release the outbox at once. Up to six working addresses are kept for each peer.
+
+Transfers have an idle limit in place of a total time limit. A receiver keeps the first part of an interrupted payload in memory for 20 minutes and tells the sender where to continue. Each peer has its own delivery task, and an item that a peer declines three times lets later items pass.
+
+The Online route retries with a growing delay of up to 30 seconds, renews a rejected session, allows four minutes for each stored file part, and handles each incoming message on its own.
+
+## DEC-008 · Updates from GitHub releases
+
+**Date** 2026-12-23  
+**Status** Accepted
+
+The app reads the latest release of this repository over HTTPS and accepts a file only when it matches `SHA256SUMS` from the same release. Redirects may only lead to GitHub hosts. A release without `SHA256SUMS` is treated as incomplete, so upload that file last. The checksum protects against damaged and mixed-up files. It does not replace code signing, because the file and its checksum come from the same account.
+
+A running program cannot be replaced safely on Windows. The app therefore starts a copy of itself and quits. The copy waits for the profile lock, installs, removes the package, and opens the app again. It runs the Windows Installer for installed copies and replaces the file for portable ones. A portable file must report the new version before it replaces the old one. Android installs through its package installer and only accepts an APK with the same signing key.
+
+Release files keep the names that the updater expects: `UBUNTU`, `UBUNTU_ARM64`, `WINDOWS.exe`, `WINDOWS_ARM64.exe`, `N4TSUCLIP-Setup-<version>-x64.msi`, `N4TSUCLIP-Setup-<version>-arm64.msi`, and `N4TSUCLIP-Android-<version>.apk`. Tags use `v<version>`.

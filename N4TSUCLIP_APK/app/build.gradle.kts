@@ -46,8 +46,8 @@ android {
         applicationId = "com.n4tsu.clip"
         minSdk = 24
         targetSdk = 37
-        versionCode = 109
-        versionName = "0.1.9"
+        versionCode = 200
+        versionName = "0.2.0"
         ndk.abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86_64"))
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

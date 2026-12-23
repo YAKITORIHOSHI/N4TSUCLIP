@@ -32,6 +32,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -100,6 +101,8 @@ internal fun DevicesPane(
     openChat: (String) -> Unit,
     loadReceivedMediaSources: (((List<JSONObject>) -> Unit) -> Unit)? = null,
     deleteReceivedMedia: (String) -> Unit = {},
+    autoUpdate: ((Boolean) -> Unit)? = null,
+    checkForUpdate: () -> Unit = {},
     online: @Composable () -> Unit,
 ) {
     val focus = LocalFocusManager.current
@@ -195,6 +198,15 @@ internal fun DevicesPane(
                     mediaSources = sources
                 }
             }, enabled = !busy) { Text("Delete received files and images") }
+        }
+        if (autoUpdate != null) item {
+            val automatic = snapshot.optBoolean("auto_update", true)
+            Text("Updates", style = MaterialTheme.typography.titleMedium)
+            Text("N4TSUCLIP ${LocalContext.current.let { it.packageManager.getPackageInfo(it.packageName, 0).versionName }}", style = MaterialTheme.typography.bodySmall)
+            OutlinedButton({ autoUpdate(!automatic) }, enabled = !busy) {
+                Text("Download new versions · ${if (automatic) "On" else "Off"}")
+            }
+            OutlinedButton(checkForUpdate, enabled = !busy) { Text("Check for updates") }
         }
         item { Text("Paired devices", style = MaterialTheme.typography.titleMedium) }
         if (devices.isEmpty()) item { Text("Paired devices will appear here.", style = MaterialTheme.typography.bodyMedium) }

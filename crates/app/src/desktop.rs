@@ -31,6 +31,10 @@ pub enum DesktopEvent {
         row: i64,
         result: Result<String>,
     },
+    Document {
+        row: i64,
+        result: Result<String>,
+    },
     #[cfg(target_os = "windows")]
     NetworkProfiles(String),
     Open,

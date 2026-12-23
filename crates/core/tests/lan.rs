@@ -1,8 +1,12 @@
 use std::{
     fs,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    io::{self, Read as _, Write as _},
+    net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     path::Path,
-    sync::{Arc, Barrier},
+    sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -595,5 +599,178 @@ fn message_removals_resume_after_both_lan_devices_restart() -> Result<()> {
     for entry in received {
         assert!(receiver.item(entry.row).is_err());
     }
+    Ok(())
+}
+
+/// Forwards to `target` and cuts the first large connection after `budget` bytes.
+/// Returns the listening port and the bytes sent toward the target on each connection.
+fn unreliable_link(target: u16, budget: usize) -> Result<(u16, Arc<Mutex<Vec<usize>>>)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    let sizes = Arc::new(Mutex::new(Vec::new()));
+    let counted = Arc::clone(&sizes);
+    let cut = Arc::new(AtomicBool::new(false));
+    thread::spawn(move || {
+        for client in listener.incoming() {
+            let (Ok(mut client), Ok(mut server)) =
+                (client, TcpStream::connect((Ipv4Addr::LOCALHOST, target)))
+            else {
+                continue;
+            };
+            let (Ok(mut answers), Ok(mut back)) = (server.try_clone(), client.try_clone()) else {
+                continue;
+            };
+            thread::spawn(move || {
+                let _ = io::copy(&mut answers, &mut back);
+                let _ = back.shutdown(Shutdown::Both);
+            });
+            let index = {
+                let mut sizes = counted.lock().unwrap();
+                sizes.push(0);
+                sizes.len() - 1
+            };
+            let counted = Arc::clone(&counted);
+            let cut = Arc::clone(&cut);
+            thread::spawn(move || {
+                let mut buffer = vec![0; 32 * 1024];
+                while let Ok(size) = client.read(&mut buffer) {
+                    if size == 0 || server.write_all(&buffer[..size]).is_err() {
+                        break;
+                    }
+                    let sent = {
+                        let mut sizes = counted.lock().unwrap();
+                        sizes[index] += size;
+                        sizes[index]
+                    };
+                    if sent > budget && !cut.swap(true, Ordering::SeqCst) {
+                        break;
+                    }
+                }
+                let _ = server.shutdown(Shutdown::Both);
+                let _ = client.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    Ok((port, sizes))
+}
+
+#[test]
+fn an_interrupted_file_continues_where_it_stopped() -> Result<()> {
+    let a = tempdir()?;
+    let b = tempdir()?;
+    let (sender, first) = start(a.path(), "Sender", 0)?;
+    let (receiver, second) = start(b.path(), "Receiver", 0)?;
+    let sender_id = sender.device()?.id;
+    let receiver_id = receiver.device()?.id;
+    let (port, sizes) = unreliable_link(second.port(), 2_000_000)?;
+    first.pair_endpoint(parse_endpoint(&format!("127.0.0.1:{port}"))?)?;
+    accept_pair(&first, &second)?;
+    eventually(|| Ok(sender.peers()?.len() == 1 && receiver.peers()?.len() == 1))?;
+
+    let data: Vec<u8> = (0..3_000_000_u32)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    sender.queue(receiver_id, &Item::file("recording.bin", data.clone())?)?;
+    first.wake_outbox();
+    eventually(|| Ok(sender.conversation(receiver_id, 1)?[0].state == TransferState::Delivered))?;
+    let received = receiver.conversation(sender_id, 1)?;
+    assert_eq!(receiver.item(received[0].row)?.data(), data);
+    let sizes = sizes.lock().unwrap();
+    let large: Vec<_> = sizes.iter().filter(|size| **size > 100_000).collect();
+    assert_eq!(large.len(), 2, "{sizes:?}");
+    assert!(*large[1] < 1_500_000, "{sizes:?}");
+    Ok(())
+}
+
+#[test]
+fn a_peer_that_cannot_be_called_collects_its_messages() -> Result<()> {
+    let a = tempdir()?;
+    let b = tempdir()?;
+    let (sender, first) = start(a.path(), "Sender", 0)?;
+    let (receiver, second) = start(b.path(), "Behind a firewall", 0)?;
+    let sender_id = sender.device()?.id;
+    let receiver_id = receiver.device()?.id;
+    // A saved endpoint stays in use, so moving the receiver leaves only its own calls working.
+    first.pair_endpoint(parse_endpoint(&format!("127.0.0.1:{}", second.port()))?)?;
+    accept_pair(&first, &second)?;
+    eventually(|| Ok(sender.peers()?.len() == 1 && receiver.peers()?.len() == 1))?;
+    drop(second);
+    drop(receiver);
+    let (receiver, _second) = start(b.path(), "Behind a firewall", 0)?;
+
+    let data = vec![7; 400_000];
+    sender.queue_items(
+        receiver_id,
+        &[
+            &Item::text(Kind::Chat, "Pick this up")?,
+            &Item::file("notes.bin", data.clone())?,
+        ],
+    )?;
+    first.wake_outbox();
+    let until = Instant::now() + Duration::from_secs(20);
+    while receiver.conversation(sender_id, 10)?.len() < 2 {
+        ensure!(Instant::now() < until, "the receiver did not collect");
+        thread::sleep(Duration::from_millis(50));
+    }
+    eventually(|| Ok(sender.stats()?.queued == 0))?;
+    assert!(
+        first
+            .presence(receiver_id)
+            .is_some_and(|state| state.reachable)
+    );
+    let received = receiver.conversation(sender_id, 10)?;
+    assert!(received.iter().any(|entry| {
+        matches!(entry.content, ConversationContent::File { size, .. } if size == data.len())
+    }));
+    Ok(())
+}
+
+#[test]
+fn queued_messages_leave_as_soon_as_a_peer_returns() -> Result<()> {
+    let a = tempdir()?;
+    let b = tempdir()?;
+    let (sender, first) = start(a.path(), "Sender", 0)?;
+    let (receiver, second) = start(b.path(), "Receiver", 0)?;
+    let sender_id = sender.device()?.id;
+    let receiver_id = receiver.device()?.id;
+    confirm_pair(&first, &second)?;
+    eventually(|| Ok(sender.peers()?.len() == 1 && receiver.peers()?.len() == 1))?;
+    drop(second);
+    drop(receiver);
+    sender.queue(receiver_id, &Item::text(Kind::Chat, "Welcome back")?)?;
+    // Long enough for the retry delay to grow, with the peer reported as gone.
+    thread::sleep(Duration::from_secs(22));
+    assert!(
+        first
+            .presence(receiver_id)
+            .is_some_and(|state| !state.reachable)
+    );
+
+    // The device returns on another port, as after a restart or a new network lease.
+    let (receiver, _second) = start(b.path(), "Receiver", 0)?;
+    let returned = Instant::now();
+    eventually(|| Ok(receiver.conversation(sender_id, 1)?.len() == 1))?;
+    assert!(
+        returned.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        returned.elapsed()
+    );
+    assert!(
+        first
+            .presence(receiver_id)
+            .is_some_and(|state| state.reachable)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_busy_port_moves_the_listener_to_a_nearby_one() -> Result<()> {
+    let directory = tempdir()?;
+    let taken = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    let port = taken.local_addr()?.port();
+    let store = Arc::new(Store::open(directory.path(), "Studio", &[7; 32])?);
+    let lan = Lan::start_near(store, port, false)?;
+    assert_ne!(lan.port(), port);
+    assert!(lan.port() > port && lan.port() <= port + 9);
     Ok(())
 }

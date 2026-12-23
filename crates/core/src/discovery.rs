@@ -171,8 +171,23 @@ impl Discovery {
             || links.iter().any(|link| link.contains(address))
     }
 
-    pub(crate) fn refresh(&self) {
-        *self.links.lock().expect("interfaces") = interfaces();
+    /// Returns whether an adapter or address changed since the last check.
+    pub(crate) fn refresh(&self) -> bool {
+        let current = interfaces();
+        let mut links = self.links.lock().expect("interfaces");
+        let changed = *links != current;
+        *links = current;
+        changed
+    }
+
+    pub(crate) fn is_own_address(&self, address: IpAddr) -> bool {
+        address.is_loopback()
+            || self
+                .links
+                .lock()
+                .expect("interfaces")
+                .iter()
+                .any(|link| link.address == address)
     }
 
     pub(crate) async fn run_mdns(

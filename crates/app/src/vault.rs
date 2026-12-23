@@ -183,6 +183,7 @@ impl LockedApp {
     pub fn new(ctx: &egui::Context, lock: Lock, mut options: Options) -> Self {
         theme::install(ctx);
         options.background = false;
+        options.needs_unlock = true;
         Self {
             lock,
             options,

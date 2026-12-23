@@ -11,6 +11,8 @@ A VirtualBox guest using the default NAT can show `10.0.2.15` even when the host
 
 On Windows, the diagnostics page reports the active network profile categories when Windows exposes them. Set a trusted LAN to the **Private** profile and allow N4TSUCLIP through Windows Defender Firewall for that profile. On macOS, run the app bundle and grant Local Network access under **System Settings → Privacy & Security**. On Linux, check the active firewall rules for the app’s TCP and UDP ports. [Windows network profiles](https://learn.microsoft.com/en-us/powershell/module/netconnection/get-netconnectionprofile), [macOS local network access](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
 
+Messages can still arrive when only one of the two devices accepts connections. The other one collects them with its next heartbeat, within about seven seconds. A device that shows as reachable while **Test connection** fails is usually in this state.
+
 For an offline peer, open **Clipboard history → Outbox** to see queued items. Hover over **Queued** for the last delivery error and use **Retry outbox** after changing network settings. A changed key at a saved address indicates a different installation or a reused address. Compare the pairing code with the intended device before trusting it again.
 
 **Connection checks** shows ten results per page. Each entry shows the date and time in UTC when this device recorded the result. The app keeps the latest 100 checks.

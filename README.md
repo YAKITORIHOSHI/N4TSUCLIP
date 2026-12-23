@@ -33,7 +33,7 @@ bash packaging/windows/build-msi.sh arm64
 
 1. Launch N4TSUCLIP on both devices. On desktop, open **Pair device**. On Android, open **Devices**.
 2. Choose **LAN** for a nearby or VPN-reachable device. Select the device or enter its address, then compare the full code and confirm on both devices. Choose **Online** for a device on another network. Sign in or create an account, then exchange Online invites privately and add each other’s device. [Online setup](docs/online.md)
-3. Open **Conversations** and select the paired device. Type a message, choose **Attach file**, or paste a copied image into the composer. Text and attachments from the same send share a message bubble on updated desktops. Select **Send** or press **Alt+Enter**. Press **Enter** for a new line. Chats render Markdown, and selecting a Markdown or plain-text attachment opens a preview. Select **⋮** next to a message for its timestamp, delivery status, reactions, and available actions.
+3. Open **Conversations** and select the paired device. Type a message, choose **Attach file**, or paste a copied image into the composer. Text and attachments from the same send share a message bubble on updated desktops. Select **Send** or press **Alt+Enter**. Press **Enter** for a new line. Chats render Markdown. A shared `.md` file appears formatted in its message, with the file below it. Select the file to save it. A shared SVG appears as an image. Selecting a plain-text attachment opens a preview. Select **⋮** next to a message for its timestamp, delivery status, reactions, and available actions.
 4. For automatic sync, turn on **Clipboard sync** and enable **Send my new copies** for the relevant device under **Devices**. On the receiving device, enable sync and select **Apply received copies** if you want incoming clips to replace its system clipboard. To reuse a previously shared clip, open **Clipboard history**, select its source device, and copy the item.
 5. Enable **Start at login** in **Settings** for the per-user background agent. On desktops with a system tray, closing the window can leave the agent running. Reopen it from the tray or launch the app again.
 
@@ -41,7 +41,7 @@ On Windows, notifications show the N4TSUCLIP icon. Click the notification or **O
 
 On Windows and Linux, use the N4TSUCLIP title bar to minimize, maximize, restore, or close the window. Drag the title bar to move it, double-click it to maximize or restore it, or drag a window edge to resize. The Close button follows the **Close to tray** setting.
 
-TCP uses port **47473** by default on IPv4 and, when available, IPv6. Local discovery uses IPv4 mDNS and UDP. The SQLite outbox retries queued items when the selected route becomes available.
+TCP uses port **47473** by default on IPv4 and, when available, IPv6. Local discovery uses IPv4 mDNS and UDP. The SQLite outbox retries queued items when the selected route becomes available. If another program uses the port, N4TSUCLIP moves to one of the next nine ports and paired devices follow. Only one of two devices needs to accept connections, because the other collects its messages over the connection it opens. An interrupted file continues where it stopped when both devices run 0.2.0 or later.
 
 The **Pair a device** dialog lists this device's usable addresses and listening port. For Tailscale, enter the other device’s `100.x.x.x` or Tailscale IPv6 address. Use the other device’s routed private address with VPNs such as WireGuard or ZeroTier. [Tailscale addresses](https://tailscale.com/docs/reference/reserved-ip-addresses)
 
@@ -55,6 +55,14 @@ In **Settings → Clipboard and background**, enable **Share new copies with all
 
 Pausing **Automatic clipboard sync** pauses queued clipboard transfers. Turning off **Share new copies with all paired devices** pauses transfers queued by that switch. You can cancel a queued file in its conversation.
 
+## Updates
+
+N4TSUCLIP checks this project's latest GitHub release shortly after it starts and every six hours. It downloads the file for your system and compares it with the release's `SHA256SUMS`. **Update to …** then appears at the top of the window. Selecting it closes the app, installs the new version, opens it again, and deletes the downloaded file. While the window is closed to the tray, a ready update installs itself after a minute. Profiles that need a passphrase wait for you to start the update.
+
+Turn off **Settings → Updates → Update automatically** to stop the checks. **Check for updates** still looks once when you select it. The Windows installer, the portable Windows app, and the Linux app update in place. On Android, select **Update** and allow N4TSUCLIP to install updates the first time. On macOS and for builds from source, the app links to the release page.
+
+Update from 0.1.9 or earlier by installing 0.2.0 yourself once.
+
 ## Privacy and limits
 
 Saved peer addresses, connection checks, device keys, clipboard history, attachments, and the outbox live in a SQLCipher-encrypted cache. On first launch, existing profiles migrate to encrypted storage. N4TSUCLIP keeps the cache key in the system keychain when available. If a new profile needs a passphrase, choose one during setup and enter it when the app starts. Password-protected profiles use Argon2id to derive the cache key. [SQLCipher documentation](https://www.zetetic.net/sqlcipher/sqlcipher-api/), [Argon2 specification](https://www.rfc-editor.org/rfc/rfc9106)
@@ -66,6 +74,8 @@ Both devices write the same encrypted `.json` file under `conversations/` in the
 LAN transfers travel inside Noise-encrypted sessions. Online devices encrypt messages, attachments, and clipboard payloads before uploading them. Both routes require the paired device key. Discovery advertises the device name, installation ID, and network endpoint to the LAN. The system ID hint stays local.
 
 Automatic clipboard sync starts paused. N4TSUCLIP skips Windows clipboard privacy flags, macOS concealed and transient pasteboard types, and the KDE password-manager hint. Clipboard data without a privacy marker follows the sync settings you choose. Messages are sent explicitly and received messages stay in history until you copy them.
+
+SVG files are drawn as pixels. Their scripts never run, and links to other files or websites stay closed. Drawings and formatted documents read up to 1 MiB, and a message shows up to 96 KiB of a document.
 
 Text is capped at 1 MiB and clipboard PNGs at 20 MiB and 12 megapixels. Files are capped at 64 MiB each. Completed clipboard history retains up to 250 items or 160 MiB of payloads. The outbox holds up to 128 deliveries or 128 MiB of queued payloads. An all-device transfer counts once toward the byte limit. Conversations and their attachments are retained in the profile.
 

@@ -1,3 +1,5 @@
+mod document;
+
 use std::{
     fs::{self, File},
     io::{Cursor, Read},
@@ -15,7 +17,8 @@ use jni::{
 };
 use n4tsuclip_core::{
     ConversationContent, DEFAULT_PORT, Direction, Event, Item, Kind, Lan, MAX_FILE_BYTES,
-    OnlineAction, REACTIONS, Store, decode_attachment, decode_png, parse_endpoint,
+    OnlineAction, REACTIONS, Store, check_for_update, decode_attachment, decode_png,
+    download_update, is_svg, parse_endpoint, preview_text, render_svg,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -114,6 +117,13 @@ enum Request {
         for_all: bool,
     },
     Retry,
+    Document {
+        row: i64,
+    },
+    Reconnect,
+    AutoUpdate {
+        enabled: bool,
+    },
 }
 
 impl Session {
@@ -228,6 +238,17 @@ impl Session {
                 self.store.retry_queued()?;
                 self.lan.wake_outbox();
             }
+            Request::Document { row } => {
+                let item = self.store.item(row)?;
+                ensure!(item.kind() == Kind::File, "Attachment is unavailable");
+                return Ok(document::blocks(&preview_text(item.data())));
+            }
+            Request::Reconnect => self.lan.reconnect(),
+            Request::AutoUpdate { enabled } => {
+                let mut settings = self.store.settings()?;
+                settings.auto_update = enabled;
+                self.store.set_settings(settings)?;
+            }
         }
         Ok(json!({}))
     }
@@ -289,14 +310,14 @@ impl Session {
         let mut messages = Vec::new();
         if let Some(peer) = peer.filter(|id| peers.iter().any(|saved| saved.device.id == *id)) {
             for entry in self.store.conversation(peer, 40)? {
-                let (text, is_file) = match entry.content {
+                let (text, is_file, size) = match entry.content {
                     ConversationContent::Text(text) => {
-                        (text.chars().take(4096).collect::<String>(), false)
+                        (text.chars().take(4096).collect::<String>(), false, 0)
                     }
-                    ConversationContent::File { name, .. } => (name, true),
+                    ConversationContent::File { name, size } => (name, true, size),
                 };
                 messages.push(json!({
-                    "row": entry.row, "text": text, "file": is_file, "outgoing": entry.outgoing,
+                    "row": entry.row, "text": text, "file": is_file, "size": size, "outgoing": entry.outgoing,
                     "state": format!("{:?}", entry.state), "seen": entry.seen, "at": entry.at,
                     "mine": entry.my_reaction, "theirs": entry.peer_reaction, "error": entry.last_error,
                 }));
@@ -340,7 +361,7 @@ impl Session {
         }
         Ok(json!({
             "devices": devices, "endpoints": endpoints, "requests": requests, "peer": peer, "messages": messages,
-            "clips": clips, "sync": settings.sync, "notice": notice, "apply": apply,
+            "clips": clips, "sync": settings.sync, "auto_update": settings.auto_update, "notice": notice, "apply": apply,
             "account": self.lan.online_status(),
             "reactions": REACTIONS,
         }))
@@ -392,7 +413,7 @@ pub extern "system" fn Java_com_n4tsu_clip_Native_start<'a>(
                 let key = key.as_slice().try_into().context("Invalid cache key")?;
                 let store = Arc::new(Store::open(&path, &name, key)?);
                 let lan = if lan_allowed {
-                    Lan::start(Arc::clone(&store), DEFAULT_PORT, true)?
+                    Lan::start_near(Arc::clone(&store), DEFAULT_PORT, true)?
                 } else {
                     Lan::start_online_only(Arc::clone(&store))?
                 };
@@ -448,6 +469,9 @@ pub extern "system" fn Java_com_n4tsu_clip_Native_thumbnail<'a>(
             let item = store.item(row)?;
             let image = match item.kind() {
                 Kind::Image => decode_png(item.data())?,
+                Kind::File if item.file_name().is_some_and(is_svg) => {
+                    image::DynamicImage::ImageRgba8(render_svg(item.data())?)
+                }
                 Kind::File => decode_attachment(item.data())?,
                 _ => bail!("This item has no image"),
             };
@@ -458,6 +482,29 @@ pub extern "system" fn Java_com_n4tsu_clip_Native_thumbnail<'a>(
             Ok(png.into_inner())
         })();
         env.byte_array_from_slice(&result.unwrap_or_else(|_: anyhow::Error| Vec::new()))
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// Finds a newer release and downloads its checked package. Runs apart from the session, so chats
+/// keep working during the download.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_n4tsu_clip_Native_update<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JObject<'a>,
+    folder: JString<'a>,
+) -> JString<'a> {
+    env.with_env(|env| -> jni::errors::Result<_> {
+        let folder = PathBuf::from(folder.try_to_string(env)?);
+        let result = (|| {
+            let Some(release) = check_for_update()? else {
+                return Ok(json!({}));
+            };
+            let package =
+                download_update(&release, &release.android_package(), &folder, |_, _| {})?;
+            Ok(json!({ "version": release.version, "path": package }))
+        })();
+        env.new_string(reply(result))
     })
     .resolve::<ThrowRuntimeExAndDefault>()
 }

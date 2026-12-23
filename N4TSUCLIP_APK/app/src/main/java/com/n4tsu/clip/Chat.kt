@@ -194,7 +194,9 @@ private fun Message(
             color = if (outgoing) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
         ) {
             Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (attachment) {
+                if (attachment && isMarkdown(text)) {
+                    DocumentMessage(row, text, message.optLong("size"), enabled = !busy && !pending) { download(row, text) }
+                } else if (attachment) {
                     val preview = storedThumbnail(row)
                     if (preview != null) Image(preview, text, Modifier.heightIn(max = 210.dp))
                     else Text(text, style = MaterialTheme.typography.titleSmall)
@@ -210,7 +212,8 @@ private fun Message(
                             OutlinedButton({ cancel(row) }, enabled = !busy) { Text("Cancel transfer") }
                         }
                     } else {
-                        if (attachment) OutlinedButton({ download(row, text) }, enabled = !busy) { Text("Download") }
+                        if (attachment && isMarkdown(text)) Unit
+                        else if (attachment) OutlinedButton({ download(row, text) }, enabled = !busy) { Text("Download") }
                         else OutlinedButton({ copy(row) }, enabled = !busy) { Text("Copy") }
                         if (state in listOf("Saved", "Delivered", "Seen")) {
                             OutlinedButton({ picker = true }, enabled = !busy) { Text("React") }

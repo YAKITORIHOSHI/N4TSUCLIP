@@ -208,6 +208,34 @@ pub(crate) fn valid_file_name(name: &str) -> bool {
         })
 }
 
+/// Reads a text attachment as UTF-8 or UTF-16, up to the text limit.
+pub fn preview_text(data: &[u8]) -> String {
+    let bytes = &data[..data.len().min(MAX_TEXT_BYTES)];
+    let text = if bytes.starts_with(b"\xff\xfe") || bytes.starts_with(b"\xfe\xff") {
+        let little_endian = bytes[0] == 0xff;
+        let units = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| {
+                if little_endian {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                }
+            })
+            .collect::<Vec<_>>();
+        std::borrow::Cow::Owned(String::from_utf16_lossy(&units))
+    } else {
+        String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+    };
+    let mut text = text.into_owned();
+    if data.len() > bytes.len() {
+        text.push_str("\n\nThis shows the first 1 MiB. Save the file to read the rest.");
+    }
+    text
+}
+
 pub fn decode_png(bytes: &[u8]) -> Result<DynamicImage> {
     ensure!(bytes.len() <= MAX_IMAGE_BYTES, "PNG exceeds 20 MiB");
     decode_image(PngDecoder::with_limits(Cursor::new(bytes), image_limits())?)
@@ -282,6 +310,7 @@ pub struct Settings {
     pub share_all: bool,
     pub notifications: bool,
     pub close_to_tray: bool,
+    pub auto_update: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

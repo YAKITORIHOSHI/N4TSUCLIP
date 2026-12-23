@@ -4,7 +4,8 @@ use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, Align, Layout, Rect, TextureHandle, Ui, UiBuilder, vec2};
 use n4tsuclip_core::{
     ConversationContent, ConversationEntry, ConversationSummary, Item, Kind, MAX_TEXT_BYTES, Peer,
-    REACTIONS, Store, TransferState, decode_attachment, decode_png,
+    REACTIONS, Store, TransferState, decode_attachment, decode_png, is_svg, preview_text,
+    render_svg,
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -15,8 +16,10 @@ use crate::{
     theme::{ACCENT, AMBER, CARD, GREEN, INK, Icon, LAVENDER, MUTED, PANEL, QUIET, RED, WELL},
 };
 
+pub(super) mod document;
 pub(super) mod emoji;
 pub(super) mod markdown;
+pub(super) mod svg;
 
 const PAGE_SIZE: usize = 60;
 const MESSAGE_MENU_SIZE: f32 = 26.0;
@@ -47,7 +50,8 @@ pub(super) struct Conversations {
     summaries: Vec<ConversationSummary>,
     thumbnails: BTreeMap<i64, Thumbnail>,
     reaction_icons: Option<TextureHandle>,
-    pub(super) markdown: markdown::Renderer,
+    markdown: markdown::Renderer,
+    documents: document::Documents,
     pub(super) backing_up: bool,
     issue: Option<String>,
     limit: usize,
@@ -61,6 +65,7 @@ impl Conversations {
             self.selected = peer;
             self.messages.clear();
             self.markdown.clear_chat();
+            self.documents.clear();
             self.thumbnails
                 .retain(|_, value| matches!(value, Thumbnail::Loading));
             self.limit = PAGE_SIZE;
@@ -91,6 +96,25 @@ impl Conversations {
         if self.messages.iter().flatten().any(|entry| entry.row == row) {
             self.thumbnails.insert(row, Thumbnail::Ready(texture));
         }
+    }
+
+    pub(super) fn finish_document(&mut self, row: i64, result: Result<String, String>) {
+        self.documents.finish(row, result);
+    }
+
+    pub(super) fn release_notes(&mut self, ui: &mut Ui, text: &str) {
+        self.markdown.document(ui, text);
+    }
+
+    /// Drafts live in memory only, so closing the app would lose them.
+    pub(super) fn has_drafts(&self) -> bool {
+        self.backing_up
+            || self.drafts.values().any(|draft| {
+                draft.pasting
+                    || !draft.text.trim().is_empty()
+                    || draft.image.is_some()
+                    || draft.file.is_some()
+            })
     }
 
     pub(super) fn refresh(&mut self, store: &Store, peers: &[Peer]) {
@@ -137,6 +161,7 @@ impl Conversations {
                 }
                 self.messages = messages;
                 self.markdown.retain_chat(&self.messages);
+                self.documents.retain(&self.messages);
                 self.summaries = summaries;
                 self.issue = None;
             }
@@ -246,6 +271,7 @@ impl App {
             .iter()
             .find(|entry| entry.device.id == peer)
             .is_some_and(Peer::is_online_peer);
+        let relay_issue = self.lan.online_status().issue;
         let mut backup = false;
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -266,14 +292,18 @@ impl App {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     theme::status(
                         ui,
-                        if cloud {
+                        if cloud && relay_issue.is_some() {
+                            "Online relay · reconnecting"
+                        } else if cloud {
                             "Online relay"
                         } else if online {
                             "LAN"
                         } else {
                             "LAN offline"
                         },
-                        if cloud {
+                        if cloud && relay_issue.is_some() {
+                            AMBER
+                        } else if cloud {
                             LAVENDER
                         } else if online {
                             GREEN
@@ -319,6 +349,7 @@ impl App {
         let mut action = None;
         let mut load_earlier = false;
         let mut thumbnails = Vec::new();
+        let mut opening = Vec::new();
         let loading = self
             .conversations
             .thumbnails
@@ -363,6 +394,25 @@ impl App {
                                 match &entry.content {
                                     ConversationContent::Text(text) => {
                                         self.conversations.markdown.chat(ui, entry.row, text);
+                                    }
+                                    ConversationContent::File { name, size }
+                                        if markdown::is_markdown(name) =>
+                                    {
+                                        let area = document_message(
+                                            ui,
+                                            entry.row,
+                                            name,
+                                            *size,
+                                            &mut self.conversations.documents,
+                                            &mut self.conversations.markdown,
+                                            &mut action,
+                                        );
+                                        if self.conversations.documents.get_mut(entry.row).is_none()
+                                            && opening.len() < 2
+                                            && ui.is_rect_visible(area.expand(180.0))
+                                        {
+                                            opening.push(entry.row);
+                                        }
                                     }
                                     ConversationContent::File { name, size } => {
                                         let picture = self.conversations.thumbnails.get(&entry.row);
@@ -419,6 +469,13 @@ impl App {
         for row in thumbnails {
             self.load_thumbnail(ui.ctx(), row);
         }
+        for row in opening {
+            self.conversations.documents.begin(row);
+            self.read_text(ui.ctx(), row, |row, result| DesktopEvent::Document {
+                row,
+                result,
+            });
+        }
         if load_earlier {
             self.conversations.limit += PAGE_SIZE;
             self.conversations.dirty = true;
@@ -450,6 +507,7 @@ impl App {
             Some(MessageAction::PreviewImage(row, name, texture)) => {
                 self.dialog = Some(Dialog::AttachmentImage { row, name, texture });
             }
+            Some(MessageAction::Resize(row)) => self.conversations.documents.toggle(row),
             Some(MessageAction::PreviewText(row, name)) => self.preview_text(ui.ctx(), row, name),
             Some(MessageAction::Download(row, name)) => self.save_attachment(ui.ctx(), row, &name),
             Some(MessageAction::CopyText(text)) => self.clipboard_job(Job::CopyText(text)),
@@ -645,20 +703,38 @@ impl App {
     }
 
     fn preview_text(&mut self, ctx: &egui::Context, row: i64, name: String) {
+        let image = match self.conversations.thumbnails.get(&row) {
+            Some(Thumbnail::Ready(texture)) => texture.clone(),
+            _ => None,
+        };
         self.dialog = Some(Dialog::AttachmentText {
             row,
             name,
             text: None,
+            image,
+            show_source: false,
         });
+        self.read_text(ctx, row, |row, result| DesktopEvent::TextPreview {
+            row,
+            result,
+        });
+    }
+
+    fn read_text(
+        &self,
+        ctx: &egui::Context,
+        row: i64,
+        event: fn(i64, Result<String>) -> DesktopEvent,
+    ) {
         let ctx = ctx.clone();
         let store = Arc::clone(&self.store);
         let events = self.ui_events.clone();
         thread::spawn(move || {
             let result = store.item(row).and_then(|item| {
                 ensure!(item.kind() == Kind::File, "Attachment is unavailable");
-                Ok(markdown::preview(item.data()))
+                Ok(preview_text(item.data()))
             });
-            desktop::signal(&events, &ctx, DesktopEvent::TextPreview { row, result });
+            desktop::signal(&events, &ctx, event(row, result));
         });
     }
 
@@ -673,8 +749,7 @@ impl App {
                     let texture = file
                         .file_name()
                         .filter(|name| image_name(name))
-                        .and_then(|_| decode_attachment(file.data()).ok())
-                        .map(|image| image_texture(&repaint, "file-draft".into(), image));
+                        .and_then(|_| attachment_texture(&repaint, "file-draft".into(), &file));
                     desktop::signal(
                         &events,
                         &repaint,
@@ -701,8 +776,7 @@ impl App {
             let texture = store
                 .item(row)
                 .ok()
-                .and_then(|item| decode_attachment(item.data()).ok())
-                .map(|image| image_texture(&ctx, format!("attachment-{row}"), image));
+                .and_then(|item| attachment_texture(&ctx, format!("attachment-{row}"), &item));
             desktop::signal(&events, &ctx, DesktopEvent::Thumbnail(row, texture));
         });
     }
@@ -754,6 +828,7 @@ fn feedback(
 enum MessageAction {
     PreviewImage(i64, String, TextureHandle),
     PreviewText(i64, String),
+    Resize(i64),
     Download(i64, String),
     Copy(i64),
     Cancel(i64),
@@ -857,6 +932,73 @@ fn insert_emoji(
     output.response.request_focus();
 }
 
+/// Shows a Markdown file as a formatted document with the file itself below it.
+fn document_message(
+    ui: &mut Ui,
+    row: i64,
+    name: &str,
+    size: usize,
+    documents: &mut document::Documents,
+    renderer: &mut markdown::Renderer,
+    action: &mut Option<MessageAction>,
+) -> Rect {
+    let mut area = Rect::NOTHING;
+    match documents.get_mut(row) {
+        Some(document::Document::Ready(pages)) => {
+            if !pages.skip_hidden(ui) {
+                let width = ui.available_width();
+                let content = ui
+                    .push_id(("document", row), |ui| {
+                        ui.set_width(width);
+                        if pages.text().trim().is_empty() {
+                            ui.label(theme::text("This document is empty.", 13.0, MUTED));
+                        } else {
+                            renderer.document(ui, pages.text());
+                        }
+                    })
+                    .response
+                    .rect;
+                pages.measured(width, content.height());
+                area = content;
+            }
+            if pages.is_long() {
+                let label = if pages.expanded {
+                    "Show less"
+                } else {
+                    "Show more"
+                };
+                if theme::action(ui, label, false).clicked() {
+                    *action = Some(MessageAction::Resize(row));
+                }
+            }
+            if pages.cut && (pages.expanded || !pages.is_long()) {
+                ui.label(theme::text(
+                    "This is the first part. Save the file to read the rest.",
+                    12.0,
+                    MUTED,
+                ));
+            }
+        }
+        Some(document::Document::Failed(error)) => {
+            area = ui.label(theme::text(error.as_str(), 12.5, AMBER)).rect;
+        }
+        Some(document::Document::Loading) | None => {
+            area = ui.spinner().rect;
+        }
+    }
+    ui.separator();
+    let file = ui
+        .add(theme::button(&format!("{name}  ·  {}", format_bytes(size))).truncate())
+        .on_hover_text(format!("Save {name}"));
+    file.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Save {name}"))
+    });
+    if file.clicked() {
+        *action = Some(MessageAction::Download(row, name.into()));
+    }
+    area.union(file.rect)
+}
+
 fn attachment_message(
     ui: &mut Ui,
     row: i64,
@@ -865,6 +1007,7 @@ fn attachment_message(
     picture: Option<&Thumbnail>,
     action: &mut Option<MessageAction>,
 ) -> Rect {
+    let svg = is_svg(name);
     if let Some(Thumbnail::Ready(Some(texture))) = picture {
         let response = ui.add(
             egui::Button::new(picture_widget(
@@ -878,24 +1021,26 @@ fn attachment_message(
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Preview {name}"))
         });
         if response.clicked() {
-            *action = Some(MessageAction::PreviewImage(
-                row,
-                name.into(),
-                texture.clone(),
-            ));
+            *action = Some(if svg {
+                MessageAction::PreviewText(row, name.into())
+            } else {
+                MessageAction::PreviewImage(row, name.into(), texture.clone())
+            });
         }
         response.context_menu(|ui| {
             if theme::action(ui, "Download image", false).clicked() {
                 *action = Some(MessageAction::Download(row, name.into()));
                 ui.close();
             }
-            if theme::action(ui, "Copy image", false).clicked() {
+            if !svg && theme::action(ui, "Copy image", false).clicked() {
                 *action = Some(MessageAction::Copy(row));
                 ui.close();
             }
         });
         response.rect
-    } else if markdown::is_previewable(name) {
+    } else if markdown::is_previewable(name)
+        || svg && matches!(picture, Some(Thumbnail::Ready(None)))
+    {
         let button = ui
             .add(theme::button(name).truncate())
             .on_hover_text(format!("Preview {name} · {}", format_bytes(size)));
@@ -1134,6 +1279,7 @@ fn message_width(
         .iter()
         .map(|part| match &part.content {
             ConversationContent::Text(text) => width_of(text, theme::font(14.5, false)),
+            ConversationContent::File { name, .. } if markdown::is_markdown(name) => bounds,
             ConversationContent::File { name, .. } => match pictures.get(&part.row) {
                 Some(Thumbnail::Ready(Some(texture))) => {
                     let padding = ui.spacing().button_padding.x;
@@ -1168,14 +1314,27 @@ fn picture_size(texture: &TextureHandle, bounds: egui::Vec2) -> egui::Vec2 {
 }
 
 fn image_name(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
-                .iter()
-                .any(|format| ext.eq_ignore_ascii_case(format))
-        })
+    is_svg(name)
+        || Path::new(name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
+                    .iter()
+                    .any(|format| ext.eq_ignore_ascii_case(format))
+            })
+}
+
+fn attachment_texture(ctx: &egui::Context, label: String, item: &Item) -> Option<TextureHandle> {
+    if item.file_name().is_some_and(is_svg) {
+        let image = render_svg(item.data()).ok()?;
+        let size = [image.width() as usize, image.height() as usize];
+        let image = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+        Some(ctx.load_texture(label, image, egui::TextureOptions::LINEAR))
+    } else {
+        let image = decode_attachment(item.data()).ok()?;
+        Some(image_texture(ctx, label, image))
+    }
 }
 
 fn draft_attachment(ui: &mut Ui, attachment: &mut Option<Attachment>, remove_label: &str) {

@@ -330,9 +330,13 @@ pub(super) async fn receive(
     events: &broadcast::Sender<Event>,
     private: &[u8; 32],
 ) -> Result<()> {
+    let Some(known) = known_senders(store, session)? else {
+        return Ok(());
+    };
     let transfers = existing_transfers(api.rest(Method::GET, TRANSFERS, session).query(&[
         ("recipient", format!("eq.{}", session.user.id)),
         ("target", format!("eq.{device}")),
+        ("device", known),
         ("ready", "eq.true".into()),
         ("receipt", "is.null".into()),
         ("order", "created_at.asc".into()),

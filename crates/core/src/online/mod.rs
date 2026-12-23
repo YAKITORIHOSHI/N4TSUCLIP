@@ -15,7 +15,7 @@ use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{
-    sync::{Mutex, broadcast, watch},
+    sync::{Mutex, Notify, broadcast, watch},
     time,
 };
 use uuid::Uuid;
@@ -154,6 +154,7 @@ pub(crate) struct Online {
     auth: Mutex<Auth>,
     status: RwLock<OnlineStatus>,
     changed: watch::Sender<()>,
+    nudged: Notify,
 }
 
 impl Online {
@@ -202,7 +203,13 @@ impl Online {
             }),
             status: RwLock::new(status),
             changed: watch::channel(()).0,
+            nudged: Notify::new(),
         }
+    }
+
+    /// Check the relay now instead of at the next poll.
+    pub(crate) fn nudge(&self) {
+        self.nudged.notify_one();
     }
 
     pub(crate) fn status(&self) -> OnlineStatus {
@@ -427,12 +434,19 @@ impl Online {
 
     pub(crate) async fn run(self: Arc<Self>) {
         let Some(api) = self.api.as_ref() else { return };
-        let mut tick = time::interval(Duration::from_secs(3));
-        tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         let mut changed = self.changed.subscribe();
         let mut last_links = None;
+        let mut failures = 0_u32;
         loop {
-            tick.tick().await;
+            // Back off while the relay is unreachable. New messages and a network change skip the wait.
+            let wait = Duration::from_secs((3_u64 << failures.min(4)).min(30));
+            tokio::select! {
+                _ = time::sleep(wait) => {}
+                _ = self.nudged.notified() => {
+                    // Gather items queued in the same moment and keep a steady request rate.
+                    time::sleep(Duration::from_millis(400)).await;
+                }
+            }
             let session = {
                 let mut auth = self.auth.lock().await;
                 if auth.session.is_none() {
@@ -466,6 +480,19 @@ impl Online {
                 }
                 Err(error) => Err(error),
             };
+            match &result {
+                Ok(()) => failures = 0,
+                Err(error) => {
+                    if error
+                        .downcast_ref::<ApiError>()
+                        .is_some_and(|error| error.status == StatusCode::UNAUTHORIZED)
+                        && let Some(session) = &mut self.auth.lock().await.session
+                    {
+                        Api::expire(session);
+                    }
+                    failures = failures.saturating_add(1);
+                }
+            }
             let issue = result.err().map(|error| {
                 if error
                     .downcast_ref::<ApiError>()

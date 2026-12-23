@@ -34,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,7 +66,8 @@ class MainActivity : ComponentActivity() {
         val bars = SystemBarStyle.dark(Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         val files = DeviceFiles(applicationContext)
-        setContent { N4TSUCLIPTheme { MobileApp(files) } }
+        val updates = Updates(applicationContext)
+        setContent { N4TSUCLIPTheme { MobileApp(files, updates) } }
     }
 
     override fun onResume() {
@@ -95,7 +97,7 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun MobileApp(files: DeviceFiles) {
+    private fun MobileApp(files: DeviceFiles, updates: Updates) {
         val scope = rememberCoroutineScope()
         val snackbar = remember { SnackbarHostState() }
         var screen by rememberSaveable { mutableStateOf("Chats") }
@@ -111,6 +113,8 @@ class MainActivity : ComponentActivity() {
         var lastClip by remember { mutableStateOf<Long?>(null) }
         var exportRow by rememberSaveable { mutableStateOf<Long?>(null) }
         var answering by remember { mutableStateOf<String?>(null) }
+        var update by remember { mutableStateOf<Update?>(null) }
+        val installIssue by Updates.status.collectAsState()
         val sync = snapshot.optBoolean("sync")
         val canRead = active && focused && started
         val chatPeer = peer.takeIf { screen == "Chats" }
@@ -179,6 +183,38 @@ class MainActivity : ComponentActivity() {
                 error = failure.localizedMessage ?: "Could not open N4TSUCLIP"
             } catch (_: LinkageError) {
                 error = "This installation is missing the native library for your device"
+            }
+        }
+
+        fun install(ready: Update) {
+            if (!updates.allowed()) {
+                notice("Allow N4TSUCLIP to install updates, then select Update again.")
+                startActivity(updates.permission())
+            } else runAction { updates.install(ready) }
+        }
+
+        LaunchedEffect(installIssue) {
+            installIssue?.let { notice("Update not installed · $it") }
+        }
+
+        // Android can pause the app for hours. Reconnect at once instead of waiting for old timers.
+        LaunchedEffect(started, active) {
+            if (started && active) runCatching { call("reconnect") }
+        }
+
+        val autoUpdate = snapshot.optBoolean("auto_update", false)
+        LaunchedEffect(started, active, autoUpdate) {
+            if (!started || !active || !autoUpdate) return@LaunchedEffect
+            while (isActive && update == null) {
+                delay(4_000)
+                // Without a connection, the next opening tries again.
+                try {
+                    update = updates.find()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                }
+                delay(6 * 60 * 60 * 1000L)
             }
         }
 
@@ -269,6 +305,12 @@ class MainActivity : ComponentActivity() {
                         else OutlinedButton({ screen = tab }, modifier) { Text(tab) }
                     }
                 }
+                update?.let { ready ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Version ${ready.version} is ready", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                        Button({ install(ready) }, enabled = !busy) { Text("Update") }
+                    }
+                }
                 if (!started || error != null) {
                     Text(error ?: "Opening encrypted storage…")
                     if (!started && error != null) OutlinedButton({ restart++ }) { Text("Retry") }
@@ -321,6 +363,11 @@ class MainActivity : ComponentActivity() {
                         deleteReceivedMedia = { id -> runAction {
                             call("delete_received_media", "peer" to id)
                             notice("Received files and images deleted")
+                        } },
+                        autoUpdate = { enabled -> runAction { call("auto_update", "enabled" to enabled) } },
+                        checkForUpdate = { runAction {
+                            update = updates.find()
+                            if (update == null) notice("You have the latest version")
                         } },
                         online = {
                             OnlinePane(snapshot.optJSONObject("account"), busy, pendingOnlineAction) { command, done ->

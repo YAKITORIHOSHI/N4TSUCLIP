@@ -138,12 +138,21 @@ impl Api {
         }
     }
 
+    /// Treats a rejected access token as expired, for when the local clock runs behind.
+    pub fn expire(session: &mut Session) {
+        session.expires_at = 0;
+    }
+
     pub fn rest(&self, method: Method, table: &str, session: &Session) -> RequestBuilder {
+        // Message parts carry up to 2 MB of text per request.
         self.request(method, &format!("rest/v1/{table}"), Some(session))
+            .timeout(Duration::from_secs(60))
     }
 
     pub fn storage(&self, method: Method, path: &str, session: &Session) -> RequestBuilder {
+        // A 4 MiB part needs minutes on a slow mobile uplink.
         self.request(method, &format!("storage/v1/object/{path}"), Some(session))
+            .timeout(Duration::from_secs(240))
     }
 
     pub async fn auth(

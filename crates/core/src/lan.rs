@@ -3,7 +3,7 @@ use std::{
     fmt::Display,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdListener, UdpSocket as StdUdp},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -19,7 +19,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    Check, Device, Endpoint, Kind, Peer, Store,
+    Check, Device, Endpoint, Kind, MAX_FILE_BYTES, Peer, Store,
     discovery::{Discovery, Interface, NearbyDevice},
     endpoint::{MAX_ADDRESSES, canonical_address},
     model::now,
@@ -30,11 +30,28 @@ use crate::{
 };
 
 pub const DEFAULT_PORT: u16 = 47473;
-const HANDSHAKE_TIME: Duration = Duration::from_secs(3);
+/// Covers two lost TCP connection packets on a weak wireless link.
+const HANDSHAKE_TIME: Duration = Duration::from_secs(5);
 const REQUEST_TIME: Duration = Duration::from_secs(35);
-const FILE_TIME: Duration = Duration::from_secs(180);
+/// Transfers have no overall limit while data keeps moving.
+const IDLE_TIME: Duration = Duration::from_secs(20);
+/// The receiver checks and saves a whole payload before it acknowledges.
+const SAVE_TIME: Duration = Duration::from_secs(90);
+const EXCHANGE_TIME: Duration = Duration::from_secs(2 * 60 * 60);
 const PAIR_TIME: Duration = Duration::from_secs(120);
+const HEARTBEAT: Duration = Duration::from_secs(7);
 const PRESENT_FOR: Duration = Duration::from_secs(24);
+/// One missed heartbeat is common on Wi-Fi. Two in a row need a recent sign of life.
+const MISSED_HEARTBEATS: u32 = 2;
+const RECENT: Duration = Duration::from_secs(12);
+/// How often to try calling a device that so far only reaches this one.
+const REDIAL_TIME: Duration = Duration::from_secs(60);
+const MAX_TRANSFERS: usize = 4;
+const MAX_PULLED: usize = 32;
+const BUSY: &str = "Receiver is busy. The outbox will retry.";
+const RESUME_BYTES: usize = 256 * 1024;
+const RESUME_FOR: Duration = Duration::from_secs(20 * 60);
+const FALLBACK_PORTS: u16 = 9;
 
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -67,7 +84,85 @@ pub struct PeerPresence {
     pub reachable: bool,
     pub address: SocketAddr,
     pub last_error: Option<String>,
-    checked: Instant,
+}
+
+/// What this device knows about reaching one peer.
+struct Link {
+    address: SocketAddr,
+    /// The last authenticated exchange in either direction.
+    seen: Option<Instant>,
+    /// The last heartbeat the peer opened itself and offered to collect items with.
+    pulled: Option<Instant>,
+    answered: Option<Instant>,
+    dialed: Option<Instant>,
+    misses: u32,
+    last_error: Option<String>,
+}
+
+impl Link {
+    fn new(address: SocketAddr) -> Self {
+        Self {
+            address,
+            seen: None,
+            pulled: None,
+            answered: None,
+            dialed: None,
+            misses: 0,
+            last_error: None,
+        }
+    }
+
+    fn reachable(&self) -> bool {
+        self.seen.is_some_and(|at| {
+            let quiet = at.elapsed();
+            quiet < RECENT || quiet < PRESENT_FOR && self.misses < MISSED_HEARTBEATS
+        })
+    }
+
+    /// The peer connects here, and calls to it fail. A firewall or NAT usually causes this.
+    fn collects(&self) -> bool {
+        self.misses >= MISSED_HEARTBEATS
+            && self.pulled.is_some_and(|at| at.elapsed() < PRESENT_FOR)
+            && self.dialed.is_some_and(|at| at.elapsed() < REDIAL_TIME)
+    }
+}
+
+/// The first part of an interrupted payload, kept so the sender can continue it.
+struct Partial {
+    digest: [u8; 32],
+    size: usize,
+    data: Vec<u8>,
+    at: Instant,
+}
+
+/// The peer answered and declined, as opposed to a connection that broke.
+#[derive(Debug)]
+struct Refused(String);
+
+impl Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+type Busy = Mutex<BTreeSet<Uuid>>;
+
+struct Claim<'a>(&'a Busy, Uuid);
+
+impl<'a> Claim<'a> {
+    fn new(busy: &'a Busy, peer: Uuid) -> Option<Self> {
+        let claimed = busy.lock().expect("busy peers").insert(peer);
+        // Build the claim only when it is held, because dropping one releases the peer.
+        claimed.then(|| Self(busy, peer))
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.lock().expect("busy peers").remove(&self.1);
+    }
 }
 
 pub struct LanStatus {
@@ -93,7 +188,11 @@ struct Inner {
     ipv6: bool,
     discovery: Arc<Discovery>,
     pending: Mutex<BTreeMap<Uuid, Pending>>,
-    presence: Mutex<BTreeMap<Uuid, PeerPresence>>,
+    links: Mutex<BTreeMap<Uuid, Link>>,
+    sending: Busy,
+    beating: Busy,
+    beat_again: Busy,
+    partials: Mutex<BTreeMap<(Uuid, Uuid), Partial>>,
     checks: Mutex<VecDeque<Check>>,
     events: broadcast::Sender<Event>,
     connections: Arc<Semaphore>,
@@ -132,6 +231,32 @@ impl Lan {
         Self::start_agent(store, Some(socket), discover)
     }
 
+    /// Starts on a nearby port when another program holds this one. Peers learn the new port
+    /// from discovery and heartbeats.
+    pub fn start_near(store: Arc<Store>, port: u16, discover: bool) -> Result<Self> {
+        let mut first_error = None;
+        // A previous instance can still be closing its listener.
+        for offset in [0, 0, 0].into_iter().chain(1..=FALLBACK_PORTS) {
+            let port = port.saturating_add(offset);
+            match StdListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
+                Ok(socket) => {
+                    socket.set_nonblocking(true)?;
+                    return Self::start_agent(store, Some(socket), discover);
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    if offset == 0 {
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                }
+            }
+        }
+        Err(first_error.expect("a failed listener"))
+            .with_context(|| format!("Could not open LAN TCP port {port}"))
+    }
+
     pub fn start_online_only(store: Arc<Store>) -> Result<Self> {
         Self::start_agent(store, None, false)
     }
@@ -166,11 +291,15 @@ impl Lan {
             ipv6: ipv6_listener.is_some(),
             discovery,
             pending: Mutex::new(BTreeMap::new()),
-            presence: Mutex::new(BTreeMap::new()),
+            links: Mutex::new(BTreeMap::new()),
+            sending: Mutex::new(BTreeSet::new()),
+            beating: Mutex::new(BTreeSet::new()),
+            beat_again: Mutex::new(BTreeSet::new()),
+            partials: Mutex::new(BTreeMap::new()),
             checks: Mutex::new(checks.into()),
             events,
-            connections: Arc::new(Semaphore::new(16)),
-            transfers: Semaphore::new(2),
+            connections: Arc::new(Semaphore::new(64)),
+            transfers: Semaphore::new(MAX_TRANSFERS),
             pairing: Arc::new(Semaphore::new(3)),
             wake: Notify::new(),
             conversation_wake: Notify::new(),
@@ -268,19 +397,27 @@ impl Lan {
     }
 
     pub fn presence(&self, peer: Uuid) -> Option<PeerPresence> {
-        let mut presence = self
-            .inner
-            .presence
-            .lock()
-            .expect("peer presence")
-            .get(&peer)?
-            .clone();
-        presence.reachable &= presence.checked.elapsed() < PRESENT_FOR;
-        Some(presence)
+        let links = self.inner.links.lock().expect("peer links");
+        let link = links.get(&peer)?;
+        let reachable = link.reachable();
+        Some(PeerPresence {
+            reachable,
+            address: link.address,
+            last_error: link.last_error.clone().filter(|_| !reachable),
+        })
     }
 
     pub fn wake_outbox(&self) {
         self.inner.wake.notify_one();
+        self.online.nudge();
+    }
+
+    /// Reconnect now, for example when the device wakes up or joins another network.
+    pub fn reconnect(&self) {
+        self.inner.discovery.refresh();
+        self.inner.network_changed();
+        self.inner.conversation_wake.notify_one();
+        self.online.nudge();
     }
 
     pub fn online_status(&self) -> OnlineStatus {
@@ -464,7 +601,7 @@ impl Inner {
             tokio::spawn(async move {
                 let _permit = permit;
                 let Ok(Ok(mut channel)) = timeout(
-                    HANDSHAKE_TIME,
+                    HANDSHAKE_TIME * 2,
                     Channel::open(stream, &this.private_key, false),
                 )
                 .await
@@ -482,7 +619,9 @@ impl Inner {
                     }
                     request => {
                         let deadline = match &request {
-                            Request::Transfer { header, .. } => transfer_time(header.kind),
+                            Request::Transfer { .. } | Request::Ping { pull: true, .. } => {
+                                EXCHANGE_TIME
+                            }
                             _ => REQUEST_TIME,
                         };
                         timeout(deadline, this.handle_request(&mut channel, source, request))
@@ -512,9 +651,10 @@ impl Inner {
                 port,
                 updates,
                 removals,
+                pull,
             } => {
                 let peer = self.store.authenticate(from, &channel.remote_key)?;
-                self.peer_success(&peer, source, Some(port))?;
+                self.heard_from(&peer, source, port, pull)?;
                 let mut changed = false;
                 if let Some(updates) = updates.as_deref().filter(|updates| !updates.is_empty()) {
                     changed |= self.store.receive_updates(&peer, updates)?;
@@ -530,12 +670,24 @@ impl Inner {
                 if changed {
                     let _ = self.events.send(Event::ConversationChanged);
                 }
-                channel.send_control(&reply).await
+                channel.send_control(&reply).await?;
+                if pull {
+                    // Older devices never ask, so they always see a single reply.
+                    let _ = self.offer_items(channel, &peer).await;
+                    let _ = channel.send_control(&Reply::Nothing).await;
+                }
+                Ok(())
             }
-            Request::Transfer { from, port, header } => {
+            Request::Transfer {
+                from,
+                port,
+                header,
+                resume,
+            } => {
                 let peer = self.store.authenticate(from, &channel.remote_key)?;
-                self.receive_transfer(channel, &peer, header).await?;
-                self.peer_success(&peer, source, Some(port))?;
+                self.receive_transfer(channel, &peer, header, resume)
+                    .await?;
+                self.heard_from(&peer, source, port, false)?;
                 channel.send_control(&Reply::Received).await
             }
             Request::Pair { .. } => bail!("Unexpected pairing request"),
@@ -547,22 +699,36 @@ impl Inner {
         channel: &mut Channel,
         peer: &Peer,
         header: Header,
+        resume: bool,
     ) -> Result<()> {
         header.validate()?;
         if self.store.already_received(peer, &header)? {
             return Ok(());
         }
-        let _permit = self
-            .transfers
-            .try_acquire()
-            .context("Receiver is busy. The outbox will retry.")?;
-        channel.send_control(&Reply::SendData).await?;
-        let mut data = Vec::with_capacity(header.size);
-        while data.len() < header.size {
-            let remaining = header.size - data.len();
-            let chunk = channel.read(remaining.min(CHUNK_SIZE)).await?;
-            ensure!(!chunk.is_empty(), "Empty transfer frame");
-            data.extend_from_slice(chunk);
+        let _permit = timeout(IDLE_TIME, self.transfers.acquire())
+            .await
+            .context(BUSY)??;
+        let key = (peer.device.id, header.id);
+        let mut data = resume
+            .then(|| self.take_partial(key, &header))
+            .flatten()
+            .unwrap_or_default();
+        channel
+            .send_control(&if data.is_empty() {
+                Reply::SendData
+            } else {
+                Reply::SendFrom(data.len())
+            })
+            .await?;
+        data.reserve_exact(header.size - data.len());
+        if let Err(error) = self
+            .receive_payload(channel, peer.device.id, &mut data, header.size)
+            .await
+        {
+            if data.len() >= RESUME_BYTES {
+                self.keep_partial(key, &header, data);
+            }
+            return Err(error);
         }
         let store = Arc::clone(&self.store);
         let peer = peer.clone();
@@ -588,6 +754,152 @@ impl Inner {
             });
         }
         Ok(())
+    }
+
+    async fn receive_payload(
+        &self,
+        channel: &mut Channel,
+        peer: Uuid,
+        data: &mut Vec<u8>,
+        size: usize,
+    ) -> Result<()> {
+        let mut noted = Instant::now();
+        while data.len() < size {
+            let remaining = size - data.len();
+            let chunk = timeout(IDLE_TIME, channel.read(remaining.min(CHUNK_SIZE)))
+                .await
+                .context("The transfer stopped arriving")??;
+            ensure!(!chunk.is_empty(), "Empty transfer frame");
+            data.extend_from_slice(chunk);
+            self.note_progress(peer, &mut noted);
+        }
+        Ok(())
+    }
+
+    /// Sends the payload the peer asked for and waits until it is saved there.
+    async fn send_payload(
+        &self,
+        channel: &mut Channel,
+        delivery: &Outgoing,
+        reply: Reply,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let start = match reply {
+            Reply::Received => return Ok(()),
+            Reply::SendData => 0,
+            Reply::SendFrom(start) => start,
+            _ => bail!("Device declined the transfer"),
+        };
+        let rest = bytes.get(start..).context("Invalid resume position")?;
+        let mut noted = Instant::now();
+        for chunk in rest.chunks(CHUNK_SIZE) {
+            timeout(IDLE_TIME, channel.send(chunk))
+                .await
+                .context("The transfer stopped moving")??;
+            self.note_progress(delivery.peer, &mut noted);
+        }
+        if matches!(delivery.kind, Kind::Chat | Kind::File)
+            && self.store.mark_dispatched(delivery.row)?
+        {
+            let _ = self.events.send(Event::ConversationChanged);
+        }
+        let reply = timeout(SAVE_TIME, channel.read_control())
+            .await
+            .context("Device did not confirm the transfer")??;
+        ensure!(
+            matches!(checked_reply(reply)?, Reply::Received),
+            "Device did not acknowledge the transfer"
+        );
+        Ok(())
+    }
+
+    /// Hands queued items to a peer that connected here, for networks where this device cannot
+    /// open a connection to it.
+    async fn offer_items(&self, channel: &mut Channel, peer: &Peer) -> Result<()> {
+        let Some(_claim) = Claim::new(&self.sending, peer.device.id) else {
+            return Ok(());
+        };
+        for _ in 0..MAX_PULLED {
+            let Some(delivery) = self.store.next_for(peer.device.id)? else {
+                break;
+            };
+            let Some((header, bytes)) = self.store.outgoing_payload(delivery.row)? else {
+                break;
+            };
+            let result = async {
+                timeout(IDLE_TIME, channel.send_control(&Reply::Offer(header))).await??;
+                let reply = timeout(IDLE_TIME * 2, channel.read_control())
+                    .await
+                    .context("Device did not answer the offer")??;
+                self.send_payload(channel, &delivery, checked_reply(reply)?, &bytes)
+                    .await
+            }
+            .await;
+            if let Err(error) = result {
+                self.postpone(&delivery, &error);
+                return Err(error);
+            }
+            self.store.acknowledge(delivery.row)?;
+            let _ = self.events.send(Event::Delivered);
+        }
+        Ok(())
+    }
+
+    /// Collects what the peer has queued for this device over an open heartbeat.
+    async fn pull_items(&self, channel: &mut Channel, peer: &Peer) {
+        while let Ok(Ok(Reply::Offer(header))) = timeout(IDLE_TIME, channel.read_control()).await {
+            let reply = match self.receive_transfer(channel, peer, header, true).await {
+                Ok(()) => Reply::Received,
+                Err(error) => Reply::Error(error.to_string()),
+            };
+            let failed = matches!(reply, Reply::Error(_));
+            if !matches!(
+                timeout(IDLE_TIME, channel.send_control(&reply)).await,
+                Ok(Ok(()))
+            ) || failed
+            {
+                break;
+            }
+        }
+    }
+
+    fn take_partial(&self, key: (Uuid, Uuid), header: &Header) -> Option<Vec<u8>> {
+        let mut partials = self.partials.lock().expect("partial transfers");
+        partials.retain(|_, partial| partial.at.elapsed() < RESUME_FOR);
+        partials
+            .remove(&key)
+            .filter(|partial| {
+                partial.digest == header.digest
+                    && partial.size == header.size
+                    && partial.data.len() < header.size
+            })
+            .map(|partial| partial.data)
+    }
+
+    fn keep_partial(&self, key: (Uuid, Uuid), header: &Header, data: Vec<u8>) {
+        let mut partials = self.partials.lock().expect("partial transfers");
+        partials.insert(
+            key,
+            Partial {
+                digest: header.digest,
+                size: header.size,
+                data,
+                at: Instant::now(),
+            },
+        );
+        while partials
+            .values()
+            .map(|partial| partial.data.len())
+            .sum::<usize>()
+            > 2 * MAX_FILE_BYTES
+        {
+            let oldest = partials
+                .iter()
+                .min_by_key(|(_, partial)| partial.at)
+                .map(|(key, _)| *key)
+                .expect("a kept transfer");
+            partials.remove(&oldest);
+        }
     }
 
     async fn initiate_pair(
@@ -711,7 +1023,7 @@ impl Inner {
             );
             self.store
                 .trust(&device, &channel.remote_key, address, endpoint)?;
-            self.mark_presence(device.id, address, None);
+            self.reached(device.id, address);
             self.log(address, true, format!("Paired with {}", device.name));
             self.wake.notify_one();
             let _ = self.events.send(Event::Paired(device.name));
@@ -736,9 +1048,13 @@ impl Inner {
             .into_iter()
             .map(canonical_address)
             .filter(|address| {
-                address.port() != 0 && self.discovery.allows(address.ip()) && tried.insert(*address)
+                address.port() != 0
+                    && self.discovery.allows(address.ip())
+                    // A peer behind NAT can appear at this device's own address.
+                    && !(address.port() == self.port && self.discovery.is_own_address(address.ip()))
+                    && tried.insert(*address)
             })
-            .take(MAX_ADDRESSES + 1)
+            .take(MAX_ADDRESSES + 4)
         {
             let secret = self.private_key;
             attempts.spawn(async move { (address, dial(address, &secret, pin).await) });
@@ -765,6 +1081,7 @@ impl Inner {
 
     async fn dial_peer(&self, peer: &Peer, log: bool) -> Result<(SocketAddr, Channel)> {
         let mut addresses = vec![peer.address];
+        addresses.extend(self.discovery.candidates(peer.device.id));
         if let Some(endpoint) = peer
             .endpoint
             .as_deref()
@@ -773,79 +1090,110 @@ impl Inner {
         {
             addresses.extend(resolved);
         }
-        addresses.extend(self.discovery.candidates(peer.device.id));
+        addresses.extend(self.store.routes(peer.device.id)?);
         self.dial_candidates(addresses, Some(peer.public_key), log)
             .await
     }
 
     async fn run_heartbeats(self: Arc<Self>) {
-        let mut interval = time::interval(Duration::from_secs(7));
+        let mut interval = time::interval(HEARTBEAT);
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        let mut checked = SystemTime::now();
         loop {
             tokio::select! {
-                _ = interval.tick() => self.discovery.refresh(),
+                _ = interval.tick() => {
+                    // Monotonic timers can stop during sleep, so compare the wall clock.
+                    let slept = checked.elapsed().is_ok_and(|gap| gap > HEARTBEAT * 4);
+                    checked = SystemTime::now();
+                    if self.discovery.refresh() || slept {
+                        self.network_changed();
+                    }
+                }
                 _ = self.conversation_wake.notified() => {}
             }
             let Ok(peers) = self.store.peers() else {
                 continue;
             };
-            for batch in peers.chunks(6) {
-                let mut checks = JoinSet::new();
-                for peer in batch.iter().filter(|peer| !peer.is_online_peer()).cloned() {
-                    let inner = Arc::clone(&self);
-                    checks.spawn(async move {
-                        let result = timeout(HANDSHAKE_TIME * 2, async {
-                            let (address, mut channel) = inner.dial_peer(&peer, false).await?;
-                            let mut updates = inner.store.pending_updates(&peer)?;
-                            let removals = inner.store.pending_removals(&peer)?;
-                            if !removals.is_empty() {
-                                // Leave space in the LAN control frame for message removals.
-                                updates.truncate(16);
-                            }
-                            channel
-                                .send_control(&Request::Ping {
-                                    from: inner.id,
-                                    port: inner.port,
-                                    updates: Some(updates.clone()),
-                                    removals: removals.clone(),
-                                })
-                                .await?;
-                            let reply = checked_reply(channel.read_control().await?)?;
-                            match reply {
-                                Reply::Updated | Reply::UpdatedWithRemovals => {
-                                    if !updates.is_empty() {
-                                        inner.store.acknowledge_updates(&peer, &updates)?;
-                                    }
-                                    if matches!(reply, Reply::UpdatedWithRemovals)
-                                        && !removals.is_empty()
-                                    {
-                                        inner.store.acknowledge_removals(&peer, &removals)?;
-                                    }
-                                }
-                                Reply::Ready => {}
-                                _ => bail!("Device did not acknowledge the heartbeat"),
-                            }
-                            inner.peer_success(&peer, address, None)
-                        })
-                        .await
-                        .context("Heartbeat timed out")
-                        .and_then(|result| result);
-                        if let Err(error) = result {
-                            inner.mark_presence(
-                                peer.device.id,
-                                peer.address,
-                                Some(error.to_string()),
-                            );
-                        }
-                    });
-                }
-                while checks.join_next().await.is_some() {}
+            for peer in peers.into_iter().filter(|peer| !peer.is_online_peer()) {
+                // Each peer has its own task, so one that is offline never delays the others.
+                tokio::spawn(Arc::clone(&self).heartbeat(peer));
             }
         }
     }
 
+    async fn heartbeat(self: Arc<Self>, peer: Peer) {
+        let id = peer.device.id;
+        let Some(claim) = Claim::new(&self.beating, id) else {
+            // Reactions and receipts made meanwhile go out as soon as this heartbeat ends.
+            self.beat_again.lock().expect("busy peers").insert(id);
+            return;
+        };
+        self.beat_again.lock().expect("busy peers").remove(&id);
+        let result = timeout(HANDSHAKE_TIME * 3, async {
+            let (address, mut channel) = self.dial_peer(&peer, false).await?;
+            let mut updates = self.store.pending_updates(&peer)?;
+            let removals = self.store.pending_removals(&peer)?;
+            if !removals.is_empty() {
+                // Leave space in the LAN control frame for message removals.
+                updates.truncate(16);
+            }
+            channel
+                .send_control(&Request::Ping {
+                    from: self.id,
+                    port: self.port,
+                    updates: Some(updates.clone()),
+                    removals: removals.clone(),
+                    pull: true,
+                })
+                .await?;
+            let reply = checked_reply(channel.read_control().await?)?;
+            match reply {
+                Reply::Updated | Reply::UpdatedWithRemovals => {
+                    if !updates.is_empty() {
+                        self.store.acknowledge_updates(&peer, &updates)?;
+                    }
+                    if matches!(reply, Reply::UpdatedWithRemovals) && !removals.is_empty() {
+                        self.store.acknowledge_removals(&peer, &removals)?;
+                    }
+                }
+                Reply::Ready => {}
+                _ => bail!("Device did not acknowledge the heartbeat"),
+            }
+            self.dialed(&peer, address)?;
+            Ok(channel)
+        })
+        .await
+        .context("Heartbeat timed out")
+        .and_then(|result| result);
+        match result {
+            Ok(mut channel) => {
+                self.pull_items(&mut channel, &peer).await;
+                drop(claim);
+                if self.beat_again.lock().expect("busy peers").remove(&id) {
+                    self.conversation_wake.notify_one();
+                }
+            }
+            Err(error) => self.missed(&peer, &error),
+        }
+    }
+
+    /// Starts over with every address after sleep or a change of network.
+    fn network_changed(&self) {
+        for link in self.links.lock().expect("peer links").values_mut() {
+            link.misses = 0;
+            link.dialed = None;
+        }
+        if let Err(error) = self.store.retry_connections(None) {
+            let _ = self
+                .events
+                .send(Event::ServiceError(format!("Update outbox · {error}")));
+        }
+        self.wake.notify_one();
+    }
+
     async fn run_outbox(self: Arc<Self>) {
         let mut tick = time::interval(Duration::from_millis(650));
+        tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = self.wake.notified() => {}
@@ -861,25 +1209,48 @@ impl Inner {
                     continue;
                 }
             };
-            let mut batch = JoinSet::new();
             for delivery in deliveries {
+                if self
+                    .sending
+                    .lock()
+                    .expect("busy peers")
+                    .contains(&delivery.peer)
+                    || self
+                        .links
+                        .lock()
+                        .expect("peer links")
+                        .get(&delivery.peer)
+                        .is_some_and(Link::collects)
+                {
+                    continue;
+                }
                 let inner = Arc::clone(&self);
-                batch.spawn(async move {
-                    let result = timeout(transfer_time(delivery.kind), inner.deliver(&delivery))
-                        .await
-                        .context("Transfer timed out")
-                        .and_then(|result| result);
-                    if let Err(error) = result {
-                        let reason: String = error.to_string().chars().take(420).collect();
-                        if let Err(error) = inner.store.retry_later(&delivery, &reason) {
-                            let _ = inner
-                                .events
-                                .send(Event::ServiceError(format!("Update outbox · {error}")));
+                // Peers send side by side, so a large file to one does not hold up the rest.
+                tokio::spawn(async move {
+                    let Some(claim) = Claim::new(&inner.sending, delivery.peer) else {
+                        return;
+                    };
+                    match inner.deliver(&delivery).await {
+                        Ok(()) => {
+                            drop(claim);
+                            inner.wake.notify_one();
                         }
+                        Err(error) => inner.postpone(&delivery, &error),
                     }
                 });
             }
-            while batch.join_next().await.is_some() {}
+        }
+    }
+
+    fn postpone(&self, delivery: &Outgoing, error: &anyhow::Error) {
+        let refused = error
+            .downcast_ref::<Refused>()
+            .is_some_and(|refused| !refused.0.starts_with("Receiver is busy"));
+        let reason: String = error.to_string().chars().take(420).collect();
+        if let Err(error) = self.store.retry_later(delivery, &reason, refused) {
+            let _ = self
+                .events
+                .send(Event::ServiceError(format!("Update outbox · {error}")));
         }
     }
 
@@ -914,74 +1285,115 @@ impl Inner {
         else {
             return Ok(());
         };
-        let (address, mut channel) = self.dial_peer(&peer, true).await?;
+        // Repeated failures for an absent device would push useful checks out of the list.
+        let (address, mut channel) = self
+            .dial_peer(&peer, delivery.attempts < 2)
+            .await
+            .inspect_err(|error| self.missed(&peer, error))?;
         let Some((header, bytes)) = self.store.outgoing_payload(delivery.row)? else {
             return Ok(());
         };
-        let conversation = header.kind.is_conversation();
-        channel
-            .send_control(&Request::Transfer {
+        timeout(
+            IDLE_TIME,
+            channel.send_control(&Request::Transfer {
                 from: self.id,
                 port: self.port,
                 header,
-            })
+                resume: true,
+            }),
+        )
+        .await??;
+        let reply = timeout(IDLE_TIME * 2, channel.read_control())
+            .await
+            .context("Device did not answer the transfer")??;
+        self.send_payload(&mut channel, delivery, checked_reply(reply)?, &bytes)
             .await?;
-        let reply = checked_reply(channel.read_control().await?)?;
-        match reply {
-            Reply::SendData => {
-                for chunk in bytes.chunks(CHUNK_SIZE) {
-                    channel.send(chunk).await?;
-                }
-                if conversation && self.store.mark_dispatched(delivery.row)? {
-                    let _ = self.events.send(Event::ConversationChanged);
-                }
-                ensure!(
-                    matches!(
-                        checked_reply(channel.read_control().await?)?,
-                        Reply::Received
-                    ),
-                    "Device did not acknowledge the transfer"
-                );
-            }
-            Reply::Received => {}
-            _ => bail!("Device declined the transfer"),
-        }
         self.store.acknowledge(delivery.row)?;
-        self.peer_success(&peer, address, None)?;
+        self.dialed(&peer, address)?;
         let _ = self.events.send(Event::Delivered);
         Ok(())
     }
 
-    fn peer_success(
+    /// A connection opened by the peer.
+    fn heard_from(
         &self,
         peer: &Peer,
         mut address: SocketAddr,
-        announced_port: Option<u16>,
+        port: u16,
+        pull: bool,
     ) -> Result<()> {
-        if let Some(port) = announced_port {
-            ensure!(port > 0, "Invalid peer port");
-            if peer.endpoint.is_some() {
-                address = peer.address;
-            } else {
-                address.set_port(port);
+        ensure!(port > 0, "Invalid peer port");
+        address.set_port(port);
+        let known_good = {
+            let mut links = self.links.lock().expect("peer links");
+            let link = links
+                .entry(peer.device.id)
+                .or_insert_with(|| Link::new(peer.address));
+            if pull {
+                link.pulled = Some(Instant::now());
             }
+            link.answered
+                .is_some_and(|at| at.elapsed() < REDIAL_TIME && link.misses == 0)
+        };
+        // A NAT or second adapter can hide the address that works from this side.
+        if peer.endpoint.is_none() && !known_good {
+            self.store.note_address(peer, address)?;
+            self.reached(peer.device.id, address);
+        } else {
+            self.reached(peer.device.id, peer.address);
         }
-        self.store.note_address(peer, address)?;
-        self.mark_presence(peer.device.id, address, None);
         Ok(())
     }
 
-    fn mark_presence(&self, id: Uuid, address: SocketAddr, last_error: Option<String>) {
-        let presence = PeerPresence {
-            reachable: last_error.is_none(),
-            address,
-            last_error,
-            checked: Instant::now(),
-        };
-        self.presence
+    /// The peer answered a connection from this device.
+    fn dialed(&self, peer: &Peer, address: SocketAddr) -> Result<()> {
+        self.store.note_address(peer, address)?;
+        if let Some(link) = self
+            .links
             .lock()
-            .expect("peer presence")
-            .insert(id, presence);
+            .expect("peer links")
+            .get_mut(&peer.device.id)
+        {
+            link.misses = 0;
+            link.answered = Some(Instant::now());
+        }
+        self.reached(peer.device.id, address);
+        Ok(())
+    }
+
+    fn reached(&self, id: Uuid, address: SocketAddr) {
+        let returned = {
+            let mut links = self.links.lock().expect("peer links");
+            let link = links.entry(id).or_insert_with(|| Link::new(address));
+            let returned = !link.reachable();
+            link.address = address;
+            link.seen = Some(Instant::now());
+            returned
+        };
+        // Deliver what waited for this device instead of sitting out the retry delay.
+        if returned && self.store.retry_connections(Some(id)).is_ok() {
+            self.wake.notify_one();
+        }
+    }
+
+    fn missed(&self, peer: &Peer, error: &anyhow::Error) {
+        let mut links = self.links.lock().expect("peer links");
+        let link = links
+            .entry(peer.device.id)
+            .or_insert_with(|| Link::new(peer.address));
+        link.misses = link.misses.saturating_add(1);
+        link.dialed = Some(Instant::now());
+        link.last_error = Some(error.to_string());
+    }
+
+    /// A long transfer proves the peer is there even when heartbeats wait their turn.
+    fn note_progress(&self, peer: Uuid, noted: &mut Instant) {
+        if noted.elapsed() >= Duration::from_secs(2) {
+            *noted = Instant::now();
+            if let Some(link) = self.links.lock().expect("peer links").get_mut(&peer) {
+                link.seen = Some(Instant::now());
+            }
+        }
     }
 
     fn log(&self, target: impl Display, success: bool, message: String) {
@@ -1008,14 +1420,6 @@ impl Inner {
     }
 }
 
-fn transfer_time(kind: Kind) -> Duration {
-    if kind == Kind::File {
-        FILE_TIME
-    } else {
-        REQUEST_TIME
-    }
-}
-
 async fn dial(address: SocketAddr, secret: &[u8; 32], pin: Option<[u8; 32]>) -> Result<Channel> {
     timeout(HANDSHAKE_TIME, async {
         let stream = TcpStream::connect(address)
@@ -1036,14 +1440,14 @@ async fn dial(address: SocketAddr, secret: &[u8; 32], pin: Option<[u8; 32]>) -> 
 
 fn checked_reply(reply: Reply) -> Result<Reply> {
     match reply {
-        Reply::Error(reason) => bail!(
-            "{}",
+        Reply::Error(reason) => Err(Refused(
             reason
                 .chars()
                 .filter(|ch| !ch.is_control())
                 .take(350)
-                .collect::<String>()
-        ),
+                .collect(),
+        )
+        .into()),
         reply => Ok(reply),
     }
 }

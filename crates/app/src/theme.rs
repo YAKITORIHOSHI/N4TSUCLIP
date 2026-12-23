@@ -20,6 +20,8 @@ pub const CUSTOM_TITLE_BAR: bool = cfg!(any(target_os = "windows", target_os = "
 
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
+    let code = fonts.families[&FontFamily::Monospace].clone();
+    fonts.families.insert(code_font().family, code);
     fonts.font_data.insert(
         "Montserrat".into(),
         FontData::from_static(include_bytes!(
@@ -98,6 +100,10 @@ pub fn font(size: f32, bold: bool) -> FontId {
             FontFamily::Proportional
         },
     )
+}
+
+pub fn code_font() -> FontId {
+    FontId::new(13.0, FontFamily::Name("Code".into()))
 }
 
 pub fn text(value: impl Into<String>, size: f32, color: Color32) -> RichText {

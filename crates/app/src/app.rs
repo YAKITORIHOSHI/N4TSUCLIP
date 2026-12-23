@@ -14,8 +14,9 @@ use eframe::egui::{
     Ui, pos2, vec2,
 };
 use n4tsuclip_core::{
-    Device, Direction, Event, HistoryEntry, Item, Kind, Lan, LanStatus, MAX_IMAGE_BYTES, Peer,
-    Settings, Stats, Store, TransferState, decode_png, now, parse_endpoint,
+    CURRENT_VERSION, Device, Direction, Event, HistoryEntry, Item, Kind, Lan, LanStatus,
+    MAX_IMAGE_BYTES, Peer, RELEASES_PAGE, Release, Settings, Stats, Store, TransferState,
+    decode_png, is_svg, now, parse_endpoint,
 };
 use uuid::Uuid;
 
@@ -31,7 +32,11 @@ use crate::{
         self, ACCENT, AMBER, CARD, GREEN, INK, Icon, LAVENDER, LINE, MUTED, NAV, PANEL, QUIET, RED,
         WELL,
     },
+    update::{State as UpdateState, Updater},
 };
+
+/// How long the window stays in the tray before an update may restart the app.
+const QUIET_BEFORE_UPDATE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -131,8 +136,11 @@ enum Dialog {
         row: i64,
         name: String,
         text: Option<Result<String, String>>,
+        image: Option<TextureHandle>,
+        show_source: bool,
     },
     FontLicense,
+    Update(Release),
     Remove(Peer),
     Clear,
     DeleteReceivedMedia {
@@ -208,6 +216,9 @@ pub struct App {
     file_picker: Option<mpsc::Receiver<()>>,
     toast: Option<(String, bool, Instant)>,
     window_state: WindowState,
+    hidden_since: Option<Instant>,
+    updater: Option<Updater>,
+    updates_unattended: bool,
     view: View,
     refresh_at: Instant,
 }
@@ -244,6 +255,20 @@ impl App {
                     .map(|byte| format!("{byte:02X}"))
                     .collect::<String>()
             });
+        let updater =
+            Updater::start(&options.directory, view.settings.auto_update, ctx.clone()).ok();
+        // A profile that waits for a passphrase would stay offline after an unattended restart,
+        // and a failed installation would repeat every minute.
+        let updates_unattended =
+            !options.needs_unlock && !matches!(options.update_result, Some(Err(_)));
+        let toast = options.update_result.map(|result| match result {
+            Ok(version) => (format!("Updated to {version}"), false, Instant::now()),
+            Err(error) => (
+                format!("Update not installed · {error}"),
+                true,
+                Instant::now(),
+            ),
+        });
         // Forward LAN events to a UI-owned queue so a hidden window wakes on activity.
         let mut incoming = lan.subscribe();
         let forward = ui_events.clone();
@@ -287,7 +312,10 @@ impl App {
             dialog: None,
             file_dialog: rfd::FileDialog::new(),
             file_picker: None,
-            toast: None,
+            toast,
+            hidden_since: None,
+            updater,
+            updates_unattended,
             window_state: if options.background {
                 WindowState::StartingInBackground
             } else {
@@ -358,6 +386,11 @@ impl App {
         if result.is_ok() {
             let sync_changed = self.view.settings.sync != settings.sync;
             let mode_changed = self.view.settings.share_all != settings.share_all;
+            if self.view.settings.auto_update != settings.auto_update
+                && let Some(updater) = &self.updater
+            {
+                updater.set_automatic(settings.auto_update);
+            }
             self.view.settings = settings;
             if sync_changed && let Some(tray) = &self.tray {
                 tray.update_sync(settings.sync);
@@ -379,6 +412,103 @@ impl App {
     fn quit(&mut self, ctx: &egui::Context) {
         self.window_state = WindowState::Quitting;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Closes the app so the helper can install the downloaded version and open it again.
+    fn install_update(&mut self, ctx: &egui::Context, background: bool) {
+        let Some(updater) = &self.updater else { return };
+        match updater.install(&self.startup_args, background) {
+            Ok(()) => self.quit(ctx),
+            Err(error) => self.toast(format!("Update not installed · {error:#}"), true),
+        }
+    }
+
+    /// Updates without asking while nobody is using the window.
+    fn update_in_background(&mut self, ctx: &egui::Context) {
+        if self.window_state != WindowState::InTray {
+            self.hidden_since = None;
+            return;
+        }
+        let hidden = self.hidden_since.get_or_insert_with(Instant::now).elapsed();
+        if !self.updates_unattended
+            || !self.view.settings.auto_update
+            || self
+                .updater
+                .as_ref()
+                .is_none_or(|updater| updater.ready().is_none())
+        {
+            return;
+        }
+        if hidden < QUIET_BEFORE_UPDATE {
+            ctx.request_repaint_after(QUIET_BEFORE_UPDATE - hidden);
+        } else if self.dialog.is_none()
+            && self.message.trim().is_empty()
+            && !self.conversations.has_drafts()
+        {
+            self.hidden_since = Some(Instant::now());
+            self.install_update(ctx, true);
+        }
+    }
+
+    fn updates_card(&mut self, ui: &mut Ui) {
+        let Some(updater) = &self.updater else { return };
+        let state = updater.state();
+        let mut settings = self.view.settings;
+        let mut install = false;
+        let mut check = false;
+        theme::card(PANEL, 14).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::title(ui, "Updates");
+            let (message, color) = match &state {
+                UpdateState::Idle => (format!("N4TSUCLIP {CURRENT_VERSION}"), MUTED),
+                UpdateState::Checking => ("Checking for a new version…".into(), MUTED),
+                UpdateState::Current => {
+                    (format!("N4TSUCLIP {CURRENT_VERSION} is the latest version"), GREEN)
+                }
+                UpdateState::Available(release) => {
+                    (format!("Version {} is available", release.version), LAVENDER)
+                }
+                UpdateState::Downloading { version, size, total } => (
+                    match (size * 100).checked_div(*total) {
+                        Some(percent) => format!("Downloading version {version} · {percent}%"),
+                        None => format!("Downloading version {version} · {}", format_bytes(*size as usize)),
+                    },
+                    LAVENDER,
+                ),
+                UpdateState::Ready { release, .. } => {
+                    (format!("Version {} is ready to install", release.version), LAVENDER)
+                }
+                UpdateState::Failed(error) => (error.clone(), AMBER),
+            };
+            ui.label(theme::text(message, 13.0, color));
+            setting(
+                ui,
+                "Update automatically",
+                "Download new versions from GitHub and install them while the window is closed to the tray.",
+                &mut settings.auto_update,
+            );
+            match &state {
+                UpdateState::Ready { .. } => {
+                    install = theme::action(ui, "Restart and update", true).clicked();
+                }
+                UpdateState::Available(_) => {
+                    if theme::action(ui, "Open the download page", true).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(RELEASES_PAGE));
+                    }
+                }
+                UpdateState::Checking | UpdateState::Downloading { .. } => {}
+                _ => check = theme::action(ui, "Check for updates", false).clicked(),
+            }
+        });
+        if check {
+            updater.check();
+        }
+        if settings != self.view.settings {
+            self.update_settings(settings);
+        }
+        if install {
+            self.install_update(ui.ctx(), false);
+        }
     }
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
@@ -444,6 +574,10 @@ impl App {
                     {
                         *text = Some(result.map_err(|error| format!("{error:#}")));
                     }
+                }
+                DesktopEvent::Document { row, result } => {
+                    self.conversations
+                        .finish_document(row, result.map_err(|error| format!("{error:#}")));
                 }
                 #[cfg(target_os = "windows")]
                 DesktopEvent::NetworkProfiles(value) => self.network_profiles = value,
@@ -598,6 +732,11 @@ impl App {
                         self.online.selected = false;
                     }
                     self.dialog = Some(Dialog::Pair);
+                }
+                if let Some(release) = self.updater.as_ref().and_then(Updater::ready)
+                    && theme::action(ui, &format!("Update to {}", release.version), false).clicked()
+                {
+                    self.dialog = Some(Dialog::Update(release));
                 }
                 ui.add_space(7.0);
                 let connected = !self.view.lan.interfaces.is_empty();
@@ -1671,6 +1810,9 @@ impl App {
                 }
             }
         });
+        ui.add_space(8.0);
+        self.updates_card(ui);
+        ui.add_space(8.0);
         if theme::action(ui, "Font and emoji licenses", false).clicked() {
             self.dialog = Some(Dialog::FontLicense);
         }
@@ -1849,6 +1991,7 @@ impl App {
             Dialog::AttachmentImage { .. } => "attachment-image",
             Dialog::AttachmentText { .. } => "attachment-text",
             Dialog::FontLicense => "font-license",
+            Dialog::Update(_) => "update",
             Dialog::Remove(_) => "remove",
             Dialog::Clear => "clear",
             Dialog::DeleteReceivedMedia { .. } => "delete-received-media",
@@ -1859,7 +2002,7 @@ impl App {
                 ui.disable();
             }
             let width: f32 = match id {
-                "preview" | "attachment-image" | "attachment-text" | "font-license" => 550.0,
+                "preview" | "attachment-image" | "attachment-text" | "font-license" | "update" => 550.0,
                 "online-account" => online::ACCOUNT_DIALOG_WIDTH,
                 _ => 455.0,
             };
@@ -1927,23 +2070,36 @@ impl App {
                     });
                     close
                 }
-                Dialog::AttachmentText { row, name, text } => {
+                Dialog::AttachmentText { row, name, text, image, show_source } => {
                     let close = dialog_heading(ui, "File preview");
                     ui.add(egui::Label::new(theme::text(name.as_str(), 12.5, MUTED)).truncate());
+                    let svg = is_svg(name);
+                    if image.is_some() {
+                        let label = if *show_source { "Show image" } else { "Show source" };
+                        if theme::action(ui, label, false).clicked() {
+                            *show_source = !*show_source;
+                        }
+                    } else if svg {
+                        ui.label(theme::text("Image preview unavailable", 12.5, MUTED));
+                    }
                     ui.separator();
-                    theme::vertical_scroll()
-                        .id_salt(("file-preview", *row))
-                        .max_height((ctx.content_rect().height() - 194.0).clamp(120.0, 460.0))
-                        .show(ui, |ui| match text {
-                            Some(Ok(text)) if conversations::markdown::is_markdown(name) => {
-                                self.conversations.markdown.document(ui, *row, text);
-                            }
-                            Some(Ok(text)) => {
-                                ui.label(egui::RichText::new(text.as_str()).monospace().size(13.0));
-                            }
-                            Some(Err(error)) => { ui.label(theme::text(error.as_str(), 13.0, RED)); }
-                            None => { ui.spinner(); }
-                        });
+                    let height = (ctx.content_rect().height() - 194.0).clamp(120.0, 460.0);
+                    let image = image.as_ref().filter(|_| !*show_source);
+                    if svg && image.is_none() && let Some(Ok(source)) = text {
+                        conversations::svg::source_editor(ui, *row, source, height);
+                    } else {
+                        theme::vertical_scroll()
+                            .id_salt(("file-preview", *row, *show_source))
+                            .max_height(height)
+                            .show(ui, |ui| match (image, text) {
+                                (Some(image), _) => draw_image_preview(ui, image),
+                                (_, Some(Ok(text))) => {
+                                    ui.label(egui::RichText::new(text.as_str()).monospace().size(13.0));
+                                }
+                                (_, Some(Err(error))) => { ui.label(theme::text(error.as_str(), 13.0, RED)); }
+                                (_, None) => { ui.spinner(); }
+                            });
+                    }
                     ui.add_space(6.0);
                     if theme::action(ui, "Download", false).clicked() {
                         self.save_attachment(ui.ctx(), *row, name);
@@ -1964,6 +2120,28 @@ impl App {
                         }
                     });
                     close
+                }
+                Dialog::Update(release) => {
+                    let close = dialog_heading(ui, &format!("Update to {}", release.version));
+                    ui.label(theme::text("N4TSUCLIP closes, installs the new version, and opens again. Queued messages stay in the outbox.", 13.0, MUTED));
+                    if self.conversations.has_drafts() {
+                        ui.label(theme::text("Send or copy your unsent draft first. It is not kept.", 13.0, AMBER));
+                    }
+                    if !release.notes.trim().is_empty() {
+                        ui.separator();
+                        theme::vertical_scroll().max_height(300.0).show(ui, |ui| {
+                            self.conversations.release_notes(ui, &release.notes);
+                        });
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if theme::action(ui, "Restart and update", true).clicked() {
+                            self.install_update(ctx, false);
+                            true
+                        } else {
+                            close || theme::action(ui, "Later", false).clicked()
+                        }
+                    }).inner
                 }
                 Dialog::Remove(peer) => {
                     let close = dialog_heading(ui, "Remove paired device?");
@@ -2155,6 +2333,7 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
+        self.update_in_background(ctx);
         if ctx.input(|input| input.viewport().close_requested()) {
             if was_picking {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
