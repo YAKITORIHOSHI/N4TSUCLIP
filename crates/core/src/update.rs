@@ -301,7 +301,7 @@ async fn limited(mut response: Response, limit: usize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{Read as _, Write as _},
+        io::Read as _,
         net::TcpListener,
         sync::{Arc, Mutex},
     };
