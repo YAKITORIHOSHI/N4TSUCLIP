@@ -108,6 +108,32 @@ jobs:
             }
             $result = Start-Process $exe -ArgumentList '--help' -Wait -PassThru
             if ($result.ExitCode -ne 0) { throw "Installed executable failed with exit code $($result.ExitCode)" }
+            # Run the updater on its own: once with the installer and once with a portable copy.
+            $directory = Join-Path $env:RUNNER_TEMP 'profile'
+            $updates = Join-Path $directory 'updates'
+            $portable = Join-Path $env:RUNNER_TEMP 'portable.exe'
+            Set-Content $portable 'old version'
+            foreach ($update in @(
+              @{ kind = 'Installer'; source = $msi; executable = $exe },
+              @{ kind = 'Portable'; source = (Get-Item '${{ matrix.download }}').FullName; executable = $portable }
+            )) {
+              New-Item -ItemType Directory -Force $updates | Out-Null
+              $package = Join-Path $updates (Split-Path $update.source -Leaf)
+              $helper = Join-Path $updates 'N4TSUCLIP-Updater.exe'
+              $plan = Join-Path $updates 'plan.json'
+              Copy-Item $update.source $package
+              Copy-Item '${{ matrix.download }}' $helper
+              @{ kind = $update.kind; version = 'test'; package = $package; executable = $update.executable
+                 directory = $directory; arguments = @('--help') } | ConvertTo-Json | Set-Content $plan
+              $process = Start-Process $helper -ArgumentList "--apply-update `"$plan`"" -PassThru
+              $null = $process.Handle
+              if (-not $process.WaitForExit(180000)) { throw "$($update.kind) update did not finish" }
+              if ($process.ExitCode -ne 0) { throw "$($update.kind) update failed with exit code $($process.ExitCode)" }
+              if (Test-Path $package) { throw "$($update.kind) update kept its package" }
+              if ((Get-FileHash $update.executable).Hash -ne (Get-FileHash '${{ matrix.download }}').Hash) {
+                throw "$($update.kind) update left the wrong executable"
+              }
+            }
           } finally {
             $result = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /norestart" -Wait -PassThru
             if ($result.ExitCode -ne 0 -or (Test-Path $exe)) { throw 'MSI uninstall failed.' }
