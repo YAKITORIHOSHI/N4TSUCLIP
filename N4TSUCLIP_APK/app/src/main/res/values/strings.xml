@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">N4TSUCLIP</string>
+    <string name="send_clipboard">Send clipboard</string>
 </resources>

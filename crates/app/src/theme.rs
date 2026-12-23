@@ -43,11 +43,25 @@ pub fn install(ctx: &egui::Context) {
             .or_default()
             .insert(0, "Montserrat".into());
     }
+    // Kaomoji and symbols use characters that the other fonts lack.
+    fonts.font_data.insert(
+        "Symbols".into(),
+        FontData::from_static(include_bytes!("../assets/symbols.ttf")).into(),
+    );
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(1, "Symbols".into());
+    }
     let mut strong = fonts.families[&FontFamily::Proportional].clone();
     strong.insert(0, "Montserrat Bold".into());
     fonts.families.insert(bold_family(), strong);
     ctx.set_fonts(fonts);
 
+    // The colors below are for the dark theme, also when the system uses a light one.
+    ctx.set_theme(egui::Theme::Dark);
     let mut style = (*ctx.global_style()).clone();
     style.spacing.item_spacing = vec2(8.0, 7.0);
     style.spacing.button_padding = vec2(12.0, 7.0);
@@ -352,6 +366,9 @@ pub enum Icon {
     Lock,
     Search,
     Emoji,
+    Heart,
+    Pin,
+    Trash,
     More,
 }
 
@@ -620,6 +637,44 @@ pub fn draw_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: 
             for y in [6.0, 12.0, 18.0] {
                 dot(12.0, y, 1.6);
             }
+        }
+        Icon::Heart => {
+            path(&[
+                (12.0, 20.5),
+                (4.6, 13.2),
+                (3.2, 10.2),
+                (3.6, 7.2),
+                (5.6, 5.0),
+                (8.2, 4.7),
+                (10.6, 5.9),
+                (12.0, 8.0),
+                (13.4, 5.9),
+                (15.8, 4.7),
+                (18.4, 5.0),
+                (20.4, 7.2),
+                (20.8, 10.2),
+                (19.4, 13.2),
+                (12.0, 20.5),
+            ]);
+        }
+        Icon::Pin => {
+            path(&[
+                (9.0, 3.5),
+                (15.0, 3.5),
+                (14.5, 9.5),
+                (17.5, 13.5),
+                (6.5, 13.5),
+                (9.5, 9.5),
+                (9.0, 3.5),
+            ]);
+            path(&[(12.0, 13.5), (12.0, 21.0)]);
+        }
+        Icon::Trash => {
+            path(&[(4.0, 6.5), (20.0, 6.5)]);
+            path(&[(9.0, 6.5), (9.0, 3.5), (15.0, 3.5), (15.0, 6.5)]);
+            path(&[(6.0, 6.5), (7.0, 20.5), (17.0, 20.5), (18.0, 6.5)]);
+            path(&[(10.0, 10.5), (10.0, 16.5)]);
+            path(&[(14.0, 10.5), (14.0, 16.5)]);
         }
         Icon::Search => {
             circle(10.0, 10.0, 5.5);

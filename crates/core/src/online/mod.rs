@@ -21,7 +21,7 @@ use tokio::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{Device, Event, Store, now};
+use crate::{Device, Event, Store, now, pace::Pace};
 
 use self::api::{Api, ApiError, Session, json_body};
 
@@ -146,6 +146,9 @@ impl Auth {
         Ok(session)
     }
 }
+
+/// How often a phone with its app closed asks the relay for new items.
+const RESTING_POLL: Duration = Duration::from_secs(60);
 
 pub(crate) struct Online {
     api: Option<Api>,
@@ -432,7 +435,7 @@ impl Online {
         }
     }
 
-    pub(crate) async fn run(self: Arc<Self>) {
+    pub(crate) async fn run(self: Arc<Self>, pace: Pace) {
         let Some(api) = self.api.as_ref() else { return };
         let mut changed = self.changed.subscribe();
         let mut last_links = None;
@@ -441,7 +444,7 @@ impl Online {
             // Back off while the relay is unreachable. New messages and a network change skip the wait.
             let wait = Duration::from_secs((3_u64 << failures.min(4)).min(30));
             tokio::select! {
-                _ = time::sleep(wait) => {}
+                _ = pace.wait(Some(time::Instant::now()), wait, RESTING_POLL) => {}
                 _ = self.nudged.notified() => {
                     // Gather items queued in the same moment and keep a steady request rate.
                     time::sleep(Duration::from_millis(400)).await;

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The font licence has to ship with the app, although no code reads it. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@raw/montserrat_ofl" />

@@ -62,7 +62,7 @@ static BY_SYMBOL: LazyLock<HashMap<&str, usize>> = LazyLock::new(|| {
         .collect()
 });
 
-pub(super) fn lookup(symbol: &str) -> Option<(usize, &'static str, &'static str)> {
+pub(crate) fn lookup(symbol: &str) -> Option<(usize, &'static str, &'static str)> {
     let symbol = if symbol == "❤" { "❤️" } else { symbol };
     let &index = BY_SYMBOL.get(symbol)?;
     let emoji = &CATALOG[index];
@@ -73,7 +73,7 @@ pub(super) fn uri(index: usize) -> String {
     format!("{URI_PREFIX}{index}")
 }
 
-pub(super) fn image(index: usize, size: f32) -> egui::Image<'static> {
+pub(crate) fn image(index: usize, size: f32) -> egui::Image<'static> {
     egui::Image::new(uri(index)).fit_to_exact_size(vec2(size, size))
 }
 
@@ -123,6 +123,46 @@ pub(super) fn preview_label(ui: &mut Ui, text: &str) {
     let origin = rect.min - vec2(galley.rect.left(), 0.0);
     ui.painter().galley(origin, Arc::clone(&galley), MUTED);
     paint_emoji(ui, &galley, origin, rect, 14.0);
+}
+
+/// Emojis of one category, or matches from all of them when there is a search.
+pub(crate) fn find(query: &str, category: usize) -> Vec<(&'static str, &'static str)> {
+    let query = query.trim().to_lowercase();
+    CATALOG
+        .iter()
+        .filter(|emoji| {
+            if query.is_empty() {
+                emoji.category == CATEGORIES[category]
+            } else {
+                query == emoji.symbol
+                    || query
+                        .split_whitespace()
+                        .all(|word| emoji.keywords.contains(word))
+            }
+        })
+        .map(|emoji| (emoji.symbol, emoji.name))
+        .collect()
+}
+
+pub(crate) fn clip_text(ui: &Ui, text: &str, width: f32, rows: usize) -> Arc<Galley> {
+    color_layout(
+        ui,
+        text,
+        TextFormat::simple(theme::font(13.5, false), INK),
+        TextWrapping {
+            max_width: width,
+            max_rows: rows,
+            break_anywhere: false,
+            ..Default::default()
+        },
+    )
+}
+
+pub(crate) fn paint_clip_text(ui: &mut Ui, galley: &Arc<Galley>, at: egui::Pos2) {
+    let origin = at - vec2(galley.rect.left(), 0.0);
+    let bounds = Rect::from_min_size(at, galley.size());
+    ui.painter().galley(origin, Arc::clone(galley), INK);
+    paint_emoji(ui, galley, origin, bounds, 15.0);
 }
 
 fn color_layout(ui: &Ui, text: &str, normal: TextFormat, wrap: TextWrapping) -> Arc<Galley> {

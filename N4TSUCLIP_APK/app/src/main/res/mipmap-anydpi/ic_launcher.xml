@@ -1,0 +1,4 @@
+<!-- Android 7 has no adaptive icons and shows the plain mark. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/n4tsuclip" />
+</layer-list>

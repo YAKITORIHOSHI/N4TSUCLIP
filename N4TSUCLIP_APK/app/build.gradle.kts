@@ -28,7 +28,7 @@ val syncSharedResources = tasks.register<Sync>("syncSharedResources") {
     }
     into("drawable-nodpi") {
         from(repository.resolve("crates/app/assets"))
-        include("n4tsuclip.png", "reactions.png")
+        include("reactions.png")
     }
     into("raw") {
         from(repository.resolve("src/fonts/Montserrat/OFL.txt"))
@@ -46,8 +46,8 @@ android {
         applicationId = "com.n4tsu.clip"
         minSdk = 24
         targetSdk = 37
-        versionCode = 200
-        versionName = "0.2.0"
+        versionCode = 300
+        versionName = "0.3.0"
         ndk.abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a", "x86_64"))
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

@@ -3010,16 +3010,20 @@ dependencies = [
 
 [[package]]
 name = "n4tsuclip"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "argon2",
+ "ashpd",
  "auto-launch",
  "blake3",
  "clipboard-rs",
+ "clipboard-win",
  "directories",
  "eframe",
  "egui_commonmark",
+ "futures-channel",
+ "futures-util",
  "getrandom 0.4.4",
  "hostname",
  "image",
@@ -3030,6 +3034,7 @@ dependencies = [
  "notify-rust",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "pollster",
  "pulldown-cmark",
  "rfd",
  "serde",
@@ -3037,6 +3042,7 @@ dependencies = [
  "tauri-winrt-notification",
  "tempfile",
  "time",
+ "tokio",
  "tray-icon",
  "unicode-segmentation",
  "url",
@@ -3045,12 +3051,13 @@ dependencies = [
  "windows-registry",
  "windows-sys 0.61.2",
  "winit",
+ "x11rb",
  "zeroize",
 ]
 
 [[package]]
 name = "n4tsuclip-android"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "image",
@@ -3066,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "n4tsuclip-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes-siv",
  "anyhow",

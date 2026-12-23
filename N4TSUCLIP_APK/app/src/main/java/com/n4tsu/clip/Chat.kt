@@ -46,7 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -283,7 +283,7 @@ internal fun storedThumbnail(row: Long): ImageBitmap? {
 
 @Composable
 private fun rememberReactionAtlas(): List<ImageBitmap> {
-    val resources = LocalContext.current.resources
+    val resources = LocalResources.current
     return remember(resources) {
         val bitmap = BitmapFactory.decodeResource(resources, R.drawable.reactions, BitmapFactory.Options().apply { inScaled = false })
         val columns = intArrayOf(150, 396, 645, 891, 1136, 1383)

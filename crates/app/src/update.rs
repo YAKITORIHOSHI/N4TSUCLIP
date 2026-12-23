@@ -218,7 +218,7 @@ impl Worker {
 
     fn show(&self, state: State) {
         *self.state.lock().expect("update state") = state;
-        self.ctx.request_repaint();
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
 
@@ -278,7 +278,7 @@ pub fn apply(plan: &Path) -> Result<()> {
     let plan: Plan = serde_json::from_slice(&fs::read(plan)?)?;
     let until = Instant::now() + CLOSE_TIME;
     let lock = loop {
-        if let Some(lock) = desktop::instance_lock(&plan.directory, true)? {
+        if let Some(lock) = desktop::instance_lock(&plan.directory, true, false)? {
             break lock;
         }
         ensure!(

@@ -34,6 +34,9 @@ pub(crate) struct Header {
     pub file_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_group: Option<Uuid>,
+    /// A file that was copied, not attached. It can also go on the receiver's clipboard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clipboard: bool,
 }
 
 impl Header {
@@ -59,6 +62,10 @@ impl Header {
             "Invalid conversation message group"
         );
         Ok(())
+    }
+
+    pub fn for_clipboard(&self) -> bool {
+        self.kind.is_clipboard() || self.kind == Kind::File && self.clipboard
     }
 
     pub fn item(&self, data: Vec<u8>) -> Result<Item> {
@@ -90,6 +97,12 @@ pub(crate) enum Request {
         /// The sender keeps the channel open to collect items it cannot be reached for.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pull: bool,
+        /// Copies from the other device that this one put on its clipboard.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        applied: Vec<Uuid>,
+        /// The sender saves battery and hopes to be called less often.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resting: bool,
     },
     Transfer {
         from: Uuid,
@@ -116,6 +129,10 @@ pub(crate) enum Reply {
     Received,
     /// Follows a heartbeat reply when the other device asked to pull queued items.
     Offer(Header),
+    /// Ends a pull. Devices before 0.3.0 stop reading here, which is what `Nothing` asks for too.
+    Applied(Vec<Uuid>),
+    /// Ends a pull from a device that saves battery. Older devices stop reading here too.
+    Resting,
     Nothing,
     Error(String),
 }

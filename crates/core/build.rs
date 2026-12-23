@@ -23,4 +23,6 @@ fn main() {
             println!("cargo:rustc-env={env_name}={value}");
         }
     }
+    // The release workflow passes GIPHY's key from a repository secret. It never enters the source.
+    println!("cargo:rerun-if-env-changed=N4TSUCLIP_GIPHY_KEY");
 }

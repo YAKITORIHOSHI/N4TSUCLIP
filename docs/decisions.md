@@ -65,3 +65,56 @@ The app reads the latest release of this repository over HTTPS and accepts a fil
 A running program cannot be replaced safely on Windows. The app therefore starts a copy of itself and quits. The copy waits for the profile lock, installs, removes the package, and opens the app again. It runs the Windows Installer for installed copies and replaces the file for portable ones. A portable file must report the new version before it replaces the old one. Android installs through its package installer and only accepts an APK with the same signing key.
 
 Release files keep the names that the updater expects: `UBUNTU`, `UBUNTU_ARM64`, `WINDOWS.exe`, `WINDOWS_ARM64.exe`, `N4TSUCLIP-Setup-<version>-x64.msi`, `N4TSUCLIP-Setup-<version>-arm64.msi`, and `N4TSUCLIP-Android-<version>.apk`. Tags use `v<version>`.
+
+## DEC-009 · Images on every clipboard
+
+**Date** 2026-12-23  
+**Status** Accepted
+
+Images failed to sync in three cases. Linux gave the copying program half a second to hand over the whole image, which large screenshots and Firefox exceed. An image file copied in a file manager was read as a path. A 12-megapixel phone photo has 12.2 million pixels and was refused.
+
+The app now has its own X11 reader. It waits for each part instead of the whole image, and it uses XFixes to notice a new copy, so it no longer reads the clipboard again on every poll. Windows reports new copies through its clipboard listener. macOS has no such signal, so the app reads the pasteboard counter five times a second. Wayland compositors with data control are still polled. Image files are decoded, turned the way the camera held them, and sent as clipboard images. Older versions refuse images over 12 megapixels or 20 MiB, and version 0.2.0 on Linux stops answering pastes when its clipboard holds more than one X11 request, which is 16 MiB. Images are therefore scaled down to 12 megapixels and 15 MiB before sending.
+
+Clipboards re-encode images, so the app compares pixels to recognize an image it has just sent or received. This stops an image from going back and forth when a virtual machine shares its clipboard with a host that also runs N4TSUCLIP.
+
+## DEC-010 · Copied files, choices, and confirmation
+
+**Date** 2026-12-23  
+**Status** Accepted
+
+A copied file travels as a conversation file with a `clipboard` mark in its header. Version 0.2.0 ignores the mark and shows the file in Conversations, so no version check is needed. The receiver writes the file to its data directory, because clipboards hold paths and not contents. Files in that directory are never shared again. An image file goes only once to a device that takes files, and that device makes the picture for its clipboard itself.
+
+The choice of text, images, and files is stored for each peer and applies in both directions. It also filters copies that already wait in the outbox. A receiver reports applied copies in its next heartbeat, or at the end of a pull when it cannot open a connection. Online devices use the encrypted status message. Older versions ignore both.
+
+## DEC-011 · Android in the background
+
+**Date** 2026-12-23  
+**Status** Accepted
+
+Since Android 10, only the app in front and the keyboard can read the clipboard, while any running app can write it. **Background sync** is a switch that starts off, because it costs battery. It runs a foreground service of type `connectedDevice` that keeps the connections open and applies received copies. The service needs a permanent notification, which also holds **Send clipboard** and **Pause for 1 hour**. While the switch is off, the receiver that starts the service with the phone is disabled too, so nothing runs.
+
+While the app is closed, the agent rests. The service sleeps until a copy arrives instead of asking for one. The phone tells its peers that it rests, and they call it once a minute instead of every 7 seconds. It stops its own heartbeats while they do, asks the Online relay once a minute, and holds no wake lock. A copy still arrives at once, because the sender calls the phone. A phone that nobody can call collects its items every 20 seconds. Devices on 0.2.0 ignore the hint and keep calling every 7 seconds.
+
+Sending opens an invisible window that has focus for a moment, reads the clipboard, and closes. The Quick Settings tile does the same. From Android 12 on it is an active tile, because Android loads the app of any other tile when Quick Settings shows it, also after a restart of the phone. Before Android 12 the state of an active tile is not remembered, so it stays an ordinary one there. Android can delay deliveries while the phone sleeps. [Clipboard access in Android 10](https://developer.android.com/about/versions/10/privacy/changes#clipboard-data), [connected device services](https://developer.android.com/develop/background-work/services/fgs/service-types#connected-device)
+
+## DEC-012 · Quick panel shortcuts and pasting
+
+**Date** 2026-12-23  
+**Status** Accepted
+
+The panel is a second window of the running app, so it shares the encrypted store and clipboard agent. It opens on the clipboard tab, like the Windows panel.
+
+Windows reserves Win+V and refuses to register it for other apps. A low-level keyboard hook on its own thread takes only that combination and passes on every other key. An unassigned key press in between keeps Start closed when Win is released. Nothing changes in the registry, so Windows has its shortcut back as soon as the hook ends. Windows does not show an app's hook the keys typed into programs that run as administrator. Emoji, kaomoji, and symbols are typed as Unicode input, which leaves the clipboard alone. Copies and GIFs are pasted with Ctrl+V.
+
+X11 desktops use a key grab. Cinnamon holds the Super key for its menu and replays the keys that follow, and replayed keys skip grabs on the root window. The app therefore also grabs the shortcut on the window in use. Wayland desktops use the GlobalShortcuts portal, which asks the user once. Pasting there goes through the RemoteDesktop portal, limited to the keyboard. Each paste opens and closes its own session, so the desktop does not show a permanent remote control indicator. [Global shortcuts portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.GlobalShortcuts.html), [Remote desktop portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)
+
+Local copies are recorded while sync is paused only after the user turns that on. Pinned copies are exempt from trimming, up to 50.
+
+## DEC-013 · GIFs from GIPHY
+
+**Date** 2026-12-23  
+**Status** Accepted
+
+GIPHY requires apps to call it directly and does not allow a relay server, stored copies, or reordered results. The app shows “Powered By GIPHY” with every result, keeps results in memory, and remembers recent GIFs by id. A chosen GIF is saved in the profile until the next start, because chats paste it as a file. [GIPHY API](https://developers.giphy.com/docs/api/)
+
+The key for released apps comes from a repository secret at build time and never enters the source. Anyone can extract it from the app, so it gives access to GIF search only. All users share its hourly limit until GIPHY approves the app for production. Searches wait until typing stops for 0.6 seconds, and trending GIFs reload after 15 minutes at the earliest. A key saved by the user takes priority.

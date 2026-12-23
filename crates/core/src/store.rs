@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::{
     Endpoint, conversation,
     model::{
-        Check, ConversationEntry, ConversationSummary, Device, Direction, HistoryEntry, Item, Kind,
-        Peer, Settings, Stats, TransferState, now, valid_name,
+        Check, ClipKinds, ConversationEntry, ConversationSummary, CopyDevice, Device, Direction,
+        HistoryEntry, Item, Kind, LastCopy, Peer, Settings, Stats, TransferState, now, valid_name,
     },
     storage,
     wire::{Header, noise_builder},
@@ -42,7 +42,13 @@ CREATE TABLE IF NOT EXISTS settings (
     notifications INTEGER NOT NULL DEFAULT 1,
     close_to_tray INTEGER NOT NULL DEFAULT 1,
     share_all INTEGER NOT NULL DEFAULT 0,
-    auto_update INTEGER NOT NULL DEFAULT 1
+    auto_update INTEGER NOT NULL DEFAULT 1,
+    paused_until INTEGER NOT NULL DEFAULT 0,
+    quick_panel INTEGER NOT NULL DEFAULT 1,
+    keep_history INTEGER NOT NULL DEFAULT 0,
+    auto_paste INTEGER,
+    paste_grant TEXT,
+    shortcut_allowed INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO settings (singleton) VALUES (1);
 CREATE TABLE IF NOT EXISTS peers (
@@ -55,7 +61,8 @@ CREATE TABLE IF NOT EXISTS peers (
     apply_copies INTEGER NOT NULL DEFAULT 0,
     endpoint TEXT,
     online_owner TEXT,
-    online_peer TEXT
+    online_peer TEXT,
+    clip_kinds INTEGER NOT NULL DEFAULT 7
 );
 CREATE TABLE IF NOT EXISTS peer_routes (
     peer_id TEXT NOT NULL,
@@ -84,7 +91,17 @@ CREATE TABLE IF NOT EXISTS activity (
     retry_at INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     conversation_id TEXT NOT NULL DEFAULT '',
-    message_group TEXT
+    message_group TEXT,
+    applied INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS panel_picks (
+    kind INTEGER NOT NULL,
+    value TEXT NOT NULL,
+    label TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    favorite INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (kind, value)
 );
 CREATE INDEX IF NOT EXISTS activity_queue ON activity (state, peer_id, row);
 CREATE TABLE IF NOT EXISTS clipboard_payloads (
@@ -106,6 +123,11 @@ CREATE TABLE IF NOT EXISTS receipts (
     peer_id TEXT NOT NULL,
     id TEXT NOT NULL,
     digest BLOB NOT NULL,
+    PRIMARY KEY (peer_id, id)
+);
+CREATE TABLE IF NOT EXISTS applied_reports (
+    peer_id TEXT NOT NULL,
+    id TEXT NOT NULL,
     PRIMARY KEY (peer_id, id)
 );
 CREATE TABLE IF NOT EXISTS deleted_media_receipts (
@@ -164,7 +186,8 @@ const ELIGIBLE: &str = "WITH eligible AS (
     SELECT a.row, a.peer_id, a.attempts, a.retry_at, a.kind, a.id, a.at FROM activity a
     JOIN peers p ON p.id=a.peer_id CROSS JOIN settings s
     WHERE a.state=1 AND p.online_owner IS ?2 AND (a.automatic=0 OR (s.sync AND (
-        (a.automatic=1 AND p.send_copies) OR (a.automatic=2 AND s.share_all))))
+        (a.automatic=1 AND p.send_copies) OR (a.automatic=2 AND s.share_all))
+        AND p.clip_kinds & (CASE a.kind WHEN 0 THEN 1 WHEN 1 THEN 2 ELSE 4 END)))
     AND (a.conversation_id='' OR EXISTS(SELECT 1 FROM conversations c
         WHERE c.id=a.conversation_id AND c.peer_id=p.id AND c.public_key=p.public_key))
 )";
@@ -267,6 +290,28 @@ impl Store {
                 "ALTER TABLE settings ADD COLUMN auto_update INTEGER NOT NULL DEFAULT 1;",
             )?;
         }
+        for (table, column, definition) in [
+            ("settings", "paused_until", "INTEGER NOT NULL DEFAULT 0"),
+            ("peers", "clip_kinds", "INTEGER NOT NULL DEFAULT 7"),
+            ("activity", "applied", "INTEGER NOT NULL DEFAULT 0"),
+            ("settings", "quick_panel", "INTEGER NOT NULL DEFAULT 1"),
+            ("settings", "keep_history", "INTEGER NOT NULL DEFAULT 0"),
+            ("settings", "auto_paste", "INTEGER"),
+            ("settings", "paste_grant", "TEXT"),
+            ("settings", "shortcut_allowed", "INTEGER NOT NULL DEFAULT 0"),
+            ("activity", "pinned", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+                [table, column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                connection.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+                ))?;
+            }
+        }
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS activity_conversation ON activity (conversation_id, id, direction)
              WHERE conversation_id != '';
@@ -307,7 +352,7 @@ impl Store {
         Ok(store)
     }
 
-    fn db(&self) -> Result<MutexGuard<'_, Connection>> {
+    pub(crate) fn db(&self) -> Result<MutexGuard<'_, Connection>> {
         self.connection
             .lock()
             .map_err(|_| anyhow::anyhow!("Local storage is unavailable"))
@@ -375,22 +420,46 @@ impl Store {
 
     pub fn set_settings(&self, settings: Settings) -> Result<()> {
         self.db()?.execute(
-            "UPDATE settings SET sync=?1, notifications=?2, close_to_tray=?3, share_all=?4, auto_update=?5 WHERE singleton=1",
+            "UPDATE settings SET sync=?1, notifications=?2, close_to_tray=?3, share_all=?4, auto_update=?5,
+             quick_panel=?6, keep_history=?7, auto_paste=?8,
+             paused_until=CASE WHEN ?1 THEN 0 ELSE ?9 END WHERE singleton=1",
             params![
                 settings.sync,
                 settings.notifications,
                 settings.close_to_tray,
                 settings.share_all,
                 settings.auto_update,
+                settings.quick_panel,
+                settings.keep_history,
+                settings.auto_paste,
+                settings.paused_until,
             ],
         )?;
         Ok(())
     }
 
+    /// Turns clipboard sync off and on again after some time. Copies made meanwhile stay here.
+    pub fn pause_sync(&self, seconds: i64) -> Result<()> {
+        self.db()?.execute(
+            "UPDATE settings SET sync=0, paused_until=?1 WHERE singleton=1 AND (sync OR paused_until>0)",
+            [now() + seconds.max(1)],
+        )?;
+        Ok(())
+    }
+
+    /// Ends a timed pause whose time is up. Returns whether sync was turned on.
+    pub fn resume_sync_if_due(&self) -> Result<bool> {
+        Ok(self.db()?.execute(
+            "UPDATE settings SET sync=1, paused_until=0
+             WHERE singleton=1 AND NOT sync AND paused_until>0 AND paused_until<=?1",
+            [now()],
+        )? != 0)
+    }
+
     pub fn peers(&self) -> Result<Vec<Peer>> {
         let connection = self.db()?;
         let mut query = connection.prepare(
-            "SELECT id, name, platform, public_key, address, send_copies, apply_copies, endpoint, online_owner, online_peer
+            "SELECT id, name, platform, public_key, address, send_copies, apply_copies, endpoint, online_owner, online_peer, clip_kinds
              FROM peers ORDER BY name COLLATE NOCASE, id",
         )?;
         Ok(query
@@ -555,6 +624,34 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_peer_clips(&self, id: Uuid, clips: ClipKinds) -> Result<()> {
+        ensure!(
+            self.db()?.execute(
+                "UPDATE peers SET clip_kinds=?1 WHERE id=?2",
+                params![clips.bits(), id.to_string()],
+            )? == 1,
+            "Device is no longer paired"
+        );
+        Ok(())
+    }
+
+    /// Whether any paired device takes this kind of copy from here.
+    pub fn sends(&self, kind: Kind) -> Result<bool> {
+        let share_all = self.settings()?.share_all;
+        Ok(self
+            .peers()?
+            .iter()
+            .any(|peer| (share_all || peer.send_copies) && peer.clips.allows(kind)))
+    }
+
+    /// Whether a received copy may replace this device's clipboard.
+    pub fn applies(&self, peer: Uuid, kind: Kind) -> Result<bool> {
+        Ok(self.settings()?.sync
+            && self
+                .peer(peer)?
+                .is_some_and(|peer| peer.apply_copies && peer.clips.allows(kind)))
+    }
+
     pub fn forget(&self, id: Uuid) -> Result<()> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
@@ -614,6 +711,25 @@ impl Store {
         item: &Item,
         expected_share_all: Option<bool>,
     ) -> Result<(usize, usize)> {
+        self.capture_for(item, expected_share_all, 0)
+    }
+
+    /// Captures the picture inside a copied image file. Devices that take files are left out,
+    /// because they get the file itself and can paste both.
+    pub fn capture_file_picture(
+        &self,
+        item: &Item,
+        expected_share_all: Option<bool>,
+    ) -> Result<(usize, usize)> {
+        self.capture_for(item, expected_share_all, 4)
+    }
+
+    fn capture_for(
+        &self,
+        item: &Item,
+        expected_share_all: Option<bool>,
+        without: i64,
+    ) -> Result<(usize, usize)> {
         ensure!(
             item.kind.is_clipboard() || item.kind == Kind::File,
             "Only clipboard items sync automatically"
@@ -621,10 +737,15 @@ impl Store {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         let settings = read_settings(&tx)?;
+        if !settings.sync && settings.keep_history && item.kind.is_clipboard() {
+            insert_item(&tx, item, Uuid::now_v7(), Entry::Local, None)?;
+            trim_history(&tx)?;
+            tx.commit()?;
+            return Ok((0, 0));
+        }
         if !settings.sync
             || expected_share_all.is_some_and(|mode| mode != settings.share_all)
-            || item.kind == Kind::File
-                && !(settings.share_all && Item::can_broadcast_file(&item.preview))
+            || item.kind == Kind::File && !Item::can_broadcast_file(&item.preview)
         {
             return Ok((0, 0));
         }
@@ -634,11 +755,17 @@ impl Store {
         }
         let eligible = {
             let mut statement = tx.prepare(
-                "SELECT id, name, platform, public_key, address, send_copies, apply_copies, endpoint, online_owner, online_peer
-                 FROM peers WHERE ?1 OR send_copies=1 ORDER BY name, id",
+                "SELECT id, name, platform, public_key, address, send_copies, apply_copies, endpoint, online_owner, online_peer, clip_kinds
+                 FROM peers WHERE (?1 OR send_copies=1) AND clip_kinds & ?2 AND NOT clip_kinds & ?3
+                 ORDER BY name, id",
             )?;
+            let kind = match item.kind {
+                Kind::Text => 1_i64,
+                Kind::Image => 2,
+                _ => 4,
+            };
             statement
-                .query_map([settings.share_all], read_peer)?
+                .query_map(params![settings.share_all, kind, without], read_peer)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let (rows, bytes) = queue_usage(&tx)?;
@@ -659,7 +786,7 @@ impl Store {
                 SendMode::All,
             )
         } else {
-            let limit = rows_available.min(bytes_available / item.data.len());
+            let limit = rows_available.min(bytes_available / item.data.len().max(1));
             (eligible.len().min(limit), SendMode::Selected)
         };
         for peer in eligible.iter().take(queued) {
@@ -715,10 +842,11 @@ impl Store {
         Ok(self
             .db()?
             .query_row(
-                "SELECT a.id, a.kind, a.digest, a.payload, a.preview, a.message_group FROM activity_payloads a
+                "SELECT a.id, a.kind, a.digest, a.payload, a.preview, a.message_group, a.automatic FROM activity_payloads a
              JOIN peers p ON a.peer_id=p.id CROSS JOIN settings s
              WHERE a.row=?1 AND a.state=1 AND (a.automatic=0 OR (s.sync AND (
-                (a.automatic=1 AND p.send_copies) OR (a.automatic=2 AND s.share_all))))
+                (a.automatic=1 AND p.send_copies) OR (a.automatic=2 AND s.share_all))
+                AND p.clip_kinds & (CASE a.kind WHEN 0 THEN 1 WHEN 1 THEN 2 ELSE 4 END)))
              AND (a.conversation_id='' OR EXISTS(SELECT 1 FROM conversations c
                 WHERE c.id=a.conversation_id AND c.peer_id=p.id AND c.public_key=p.public_key))",
                 [row],
@@ -736,6 +864,7 @@ impl Store {
                             None
                         },
                         message_group: optional_uuid(row, 5)?,
+                        clipboard: kind == Kind::File && row.get::<_, i64>(6)? != 0,
                     };
                     Ok((header, bytes))
                 },
@@ -895,7 +1024,7 @@ impl Store {
     pub fn history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
         let db = self.db()?;
         let mut query = db.prepare(
-            "SELECT row, direction, kind, preview, peer_name, at, payload_size, state, last_error, peer_id
+            "SELECT row, direction, kind, preview, peer_name, at, payload_size, state, last_error, peer_id, applied
              FROM activity_payloads WHERE conversation_id='' AND state!=3 ORDER BY at DESC, row DESC LIMIT ?1",
         )?;
         Ok(query
@@ -915,9 +1044,92 @@ impl Store {
                     size: row.get::<_, i64>(6)? as usize,
                     state: read_state(row, 7)?,
                     last_error: row.get(8)?,
+                    applied: row.get(10)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Notes that a received copy is on this device's clipboard, to tell the device it came from.
+    pub fn mark_applied(&self, row: i64) -> Result<()> {
+        self.db()?.execute(
+            "INSERT OR IGNORE INTO applied_reports (peer_id, id)
+             SELECT a.peer_id, a.id FROM activity a JOIN peers p ON p.id=a.peer_id
+             WHERE a.row=?1 AND a.direction=1",
+            [row],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_applied(&self, peer: Uuid) -> Result<Vec<Uuid>> {
+        let db = self.db()?;
+        let mut query =
+            db.prepare("SELECT id FROM applied_reports WHERE peer_id=?1 ORDER BY id DESC LIMIT 8")?;
+        Ok(query
+            .query_map([peer.to_string()], |row| parse(row, 0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn acknowledge_applied(&self, peer: Uuid, ids: &[Uuid]) -> Result<()> {
+        let db = self.db()?;
+        for id in ids {
+            db.execute(
+                "DELETE FROM applied_reports WHERE peer_id=?1 AND id=?2",
+                params![peer.to_string(), id.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Records which of this device's copies the peer put on its clipboard.
+    pub(crate) fn receive_applied(&self, peer: Uuid, ids: &[Uuid]) -> Result<bool> {
+        let db = self.db()?;
+        let mut changed = false;
+        for id in ids.iter().take(64) {
+            changed |= db.execute(
+                "UPDATE activity SET applied=1
+                 WHERE id=?1 AND peer_id=?2 AND direction=2 AND automatic!=0 AND applied=0",
+                params![id.to_string(), peer.to_string()],
+            )? != 0;
+        }
+        Ok(changed)
+    }
+
+    /// The latest automatic copy from this device and what became of it on each other one.
+    pub fn last_copy(&self) -> Result<Option<LastCopy>> {
+        let db = self.db()?;
+        let mut query = db.prepare(
+            "SELECT id, peer_name, preview, state, applied FROM activity
+             WHERE direction=2 AND automatic!=0 AND state IN (1, 2) ORDER BY id DESC LIMIT 128",
+        )?;
+        let mut rows = query.query([])?;
+        let mut last: Option<LastCopy> = None;
+        while let Some(row) = rows.next()? {
+            let id: Uuid = parse(row, 0)?;
+            let at = id.get_timestamp().map_or(0, |time| time.to_unix().0 as i64);
+            let copy = last.get_or_insert(LastCopy {
+                preview: row.get(2)?,
+                at,
+                devices: Vec::new(),
+            });
+            // An image file goes out as a file to some devices and as a picture to others.
+            if copy.at - at > 3 {
+                break;
+            }
+            let name: String = row.get(1)?;
+            if !copy.devices.iter().any(|device| device.name == name) {
+                copy.devices.push(CopyDevice {
+                    name,
+                    delivered: read_state(row, 3)? == TransferState::Delivered,
+                    applied: row.get(4)?,
+                });
+            }
+        }
+        if let Some(copy) = &mut last {
+            copy.devices
+                .sort_by_cached_key(|device| device.name.to_lowercase());
+        }
+        Ok(last)
     }
 
     pub fn item(&self, row: i64) -> Result<Item> {
@@ -1234,6 +1446,7 @@ fn read_peer(row: &Row<'_>) -> rusqlite::Result<Peer> {
         apply_copies: row.get(6)?,
         endpoint: row.get(7)?,
         online: optional_uuid(row, 8)?.zip(optional_uuid(row, 9)?),
+        clips: ClipKinds::from_bits(row.get(10)?),
     })
 }
 
@@ -1253,7 +1466,7 @@ fn check_peer_key(conn: &Connection, id: Uuid, key: &[u8; 32]) -> Result<()> {
 
 fn read_peer_by_id(conn: &Connection, id: Uuid) -> rusqlite::Result<Option<Peer>> {
     conn.query_row(
-        "SELECT id, name, platform, public_key, address, send_copies, apply_copies, endpoint, online_owner, online_peer FROM peers WHERE id=?1",
+        "SELECT id, name, platform, public_key, address, send_copies, apply_copies, endpoint, online_owner, online_peer, clip_kinds FROM peers WHERE id=?1",
         [id.to_string()], read_peer,
     ).optional()
 }
@@ -1273,7 +1486,8 @@ enum SendMode {
 
 fn read_settings(db: &Connection) -> rusqlite::Result<Settings> {
     db.query_row(
-        "SELECT sync, notifications, close_to_tray, share_all, auto_update FROM settings",
+        "SELECT sync, notifications, close_to_tray, share_all, auto_update,
+            quick_panel, keep_history, auto_paste, paused_until FROM settings",
         [],
         |row| {
             Ok(Settings {
@@ -1282,6 +1496,10 @@ fn read_settings(db: &Connection) -> rusqlite::Result<Settings> {
                 close_to_tray: row.get(2)?,
                 share_all: row.get(3)?,
                 auto_update: row.get(4)?,
+                quick_panel: row.get(5)?,
+                keep_history: row.get(6)?,
+                auto_paste: row.get(7)?,
+                paused_until: row.get(8)?,
             })
         },
     )
@@ -1424,7 +1642,7 @@ fn trim_history(conn: &Connection) -> Result<()> {
             SELECT row FROM (
                 SELECT row, row_number() OVER (ORDER BY at DESC, row DESC) AS position,
                     sum(payload_size) OVER (ORDER BY at DESC, row DESC) AS bytes
-                FROM activity_payloads WHERE conversation_id='' AND state != 1
+                FROM activity_payloads WHERE conversation_id='' AND state != 1 AND pinned=0
             ) WHERE position > ?1 OR bytes > ?2
         )",
         params![RETAIN_ROWS as i64, RETAIN_BYTES as i64],
@@ -1624,6 +1842,7 @@ mod tests {
             digest: item.digest,
             file_name: None,
             message_group: None,
+            clipboard: false,
         };
 
         assert!(store.record_incoming(&peer, &header, &item)?.is_some());
@@ -1661,6 +1880,7 @@ mod tests {
             digest: item.digest,
             file_name: item.file_name().map(str::to_owned),
             message_group,
+            clipboard: false,
         };
         let file = Item::file("attachment.txt", b"file contents".to_vec())?;
         let text = Item::text(Kind::Chat, "Text in the same message")?;
@@ -1866,6 +2086,7 @@ mod tests {
             digest: incoming.digest,
             file_name: None,
             message_group: None,
+            clipboard: false,
         };
         let received = store
             .record_incoming(&peer, &header, &incoming)?

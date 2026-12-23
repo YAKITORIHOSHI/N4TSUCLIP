@@ -14,7 +14,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
 use n4tsuclip_core::{
-    ConversationContent, Direction, Item, Kind, Lan, Settings, Store, TransferState, parse_endpoint,
+    ClipKinds, ConversationContent, Direction, Event, Item, Kind, Lan, Settings, Store,
+    TransferState, parse_endpoint,
 };
 use tempfile::tempdir;
 
@@ -772,5 +773,119 @@ fn a_busy_port_moves_the_listener_to_a_nearby_one() -> Result<()> {
     let lan = Lan::start_near(store, port, false)?;
     assert_ne!(lan.port(), port);
     assert!(lan.port() > port && lan.port() <= port + 9);
+    Ok(())
+}
+
+#[test]
+fn copies_follow_each_devices_choice_and_report_back_when_applied() -> Result<()> {
+    let sender_dir = tempdir()?;
+    let receiver_dir = tempdir()?;
+    let (sender, first) = start(sender_dir.path(), "Studio", 0)?;
+    let (receiver, second) = start(receiver_dir.path(), "Laptop", 0)?;
+    let mut incoming = second.subscribe();
+    confirm_pair(&first, &second)?;
+    eventually(|| Ok(sender.peers()?.len() == 1 && receiver.peers()?.len() == 1))?;
+    for (store, other) in [(&sender, &receiver), (&receiver, &sender)] {
+        store.set_settings(Settings {
+            sync: true,
+            ..store.settings()?
+        })?;
+        store.set_peer_sync(other.device()?.id, true, true)?;
+    }
+    let (sender_id, receiver_id) = (sender.device()?.id, receiver.device()?.id);
+    let choose = |text, images, files| {
+        sender.set_peer_clips(
+            receiver_id,
+            ClipKinds {
+                text,
+                images,
+                files,
+            },
+        )
+    };
+
+    choose(false, true, true)?;
+    assert_eq!(sender.capture(&Item::text(Kind::Text, "Kept here")?)?.0, 0);
+    let picture = Item::picture(DynamicImage::new_rgb8(20, 10))?;
+    // A device that takes files gets the image file and not a second copy of its picture.
+    assert_eq!(sender.capture_file_picture(&picture, None)?.0, 0);
+    choose(false, true, false)?;
+    assert_eq!(sender.capture_file_picture(&picture, None)?.0, 1);
+    choose(true, true, true)?;
+
+    let file = Item::file("notes.pdf", b"copied, not attached".to_vec())?;
+    assert_eq!(sender.capture(&file)?.0, 1);
+    first.wake_outbox();
+    let mut row = None;
+    eventually(|| {
+        while let Ok(event) = incoming.try_recv() {
+            if let Event::Incoming {
+                row: received,
+                kind: Kind::File,
+                clipboard: true,
+                ..
+            } = event
+            {
+                row = Some(received);
+            }
+        }
+        Ok(row.is_some())
+    })?;
+    assert!(receiver.applies(sender_id, Kind::File)?);
+    let copy = sender.last_copy()?.context("No copy")?;
+    assert_eq!(copy.preview, "notes.pdf");
+    assert!(!copy.devices[0].applied);
+
+    receiver.mark_applied(row.context("No file arrived")?)?;
+    second.waker().statuses();
+    eventually(|| {
+        let copy = sender.last_copy()?.context("No copy")?;
+        Ok(copy.devices.len() == 1 && copy.devices[0].applied && copy.devices[0].delivered)
+    })
+}
+
+#[test]
+fn a_timed_pause_turns_sync_back_on() -> Result<()> {
+    let directory = tempdir()?;
+    let store = Store::open(directory.path(), "Test device", &[7; 32])?;
+    store.pause_sync(60)?;
+    assert_eq!(store.settings()?.paused_until, 0, "sync was already off");
+    store.set_settings(Settings {
+        sync: true,
+        ..store.settings()?
+    })?;
+    store.pause_sync(1)?;
+    assert!(!store.settings()?.sync);
+    assert!(!store.resume_sync_if_due()?);
+    eventually(|| store.resume_sync_if_due())?;
+    let settings = store.settings()?;
+    assert!(settings.sync && settings.paused_until == 0);
+    Ok(())
+}
+
+#[test]
+fn a_resting_device_still_gets_copies_at_once() -> Result<()> {
+    let desk_dir = tempdir()?;
+    let phone_dir = tempdir()?;
+    let (desk, first) = start(desk_dir.path(), "Desk", 0)?;
+    let (phone, second) = start(phone_dir.path(), "Phone", 0)?;
+    confirm_pair(&first, &second)?;
+    eventually(|| Ok(desk.peers()?.len() == 1 && phone.peers()?.len() == 1))?;
+    let phone_id = phone.device()?.id;
+    second.rest(true);
+    std::thread::sleep(Duration::from_secs(1));
+
+    desk.queue(phone_id, &Item::text(Kind::Text, "While it rests")?)?;
+    let sent = Instant::now();
+    first.wake_outbox();
+    eventually(|| Ok(phone.history(5)?.len() == 1))?;
+    assert!(sent.elapsed() < Duration::from_secs(3));
+
+    phone.queue(desk.device()?.id, &Item::text(Kind::Text, "And back")?)?;
+    second.wake_outbox();
+    eventually(|| Ok(desk.history(5)?.len() == 2))?;
+    // Longer than an active device may stay quiet.
+    std::thread::sleep(Duration::from_secs(26));
+    assert!(first.presence(phone_id).is_some_and(|link| link.reachable));
     Ok(())
 }

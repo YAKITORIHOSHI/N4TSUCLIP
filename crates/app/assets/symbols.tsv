@@ -1,0 +1,397 @@
+–	En dash	Punctuation
+—	Em dash	Punctuation
+…	Horizontal ellipsis	Punctuation
+·	Middle dot	Punctuation
+•	Bullet	Punctuation
+‣	Triangular bullet	Punctuation
+‹	Single left-pointing angle quotation mark	Punctuation
+›	Single right-pointing angle quotation mark	Punctuation
+«	Left-pointing double angle quotation mark	Punctuation
+»	Right-pointing double angle quotation mark	Punctuation
+‘	Left single quotation mark	Punctuation
+’	Right single quotation mark	Punctuation
+‚	Single low-9 quotation mark	Punctuation
+“	Left double quotation mark	Punctuation
+”	Right double quotation mark	Punctuation
+„	Double low-9 quotation mark	Punctuation
+¡	Inverted exclamation mark	Punctuation
+¿	Inverted question mark	Punctuation
+§	Section sign	Punctuation
+¶	Pilcrow sign	Punctuation
+†	Dagger	Punctuation
+‡	Double dagger	Punctuation
+‰	Per mille sign	Punctuation
+′	Prime	Punctuation
+″	Double prime	Punctuation
+‴	Triple prime	Punctuation
+※	Reference mark	Punctuation
+©	Copyright sign	Punctuation
+®	Registered sign	Punctuation
+™	Trade mark sign	Punctuation
+℠	Service mark	Punctuation
+ª	Feminine ordinal indicator	Punctuation
+º	Masculine ordinal indicator	Punctuation
+¹	Superscript one	Punctuation
+²	Superscript two	Punctuation
+³	Superscript three	Punctuation
+⁴	Superscript four	Punctuation
+⁵	Superscript five	Punctuation
+⁶	Superscript six	Punctuation
+⁷	Superscript seven	Punctuation
+⁸	Superscript eight	Punctuation
+⁹	Superscript nine	Punctuation
+⁰	Superscript zero	Punctuation
+№	Numero sign	Punctuation
+「	Left corner bracket	Punctuation
+」	Right corner bracket	Punctuation
+『	Left white corner bracket	Punctuation
+』	Right white corner bracket	Punctuation
+【	Left black lenticular bracket	Punctuation
+】	Right black lenticular bracket	Punctuation
+〔	Left tortoise shell bracket	Punctuation
+〕	Right tortoise shell bracket	Punctuation
+《	Left double angle bracket	Punctuation
+》	Right double angle bracket	Punctuation
+〈	Left angle bracket	Punctuation
+〉	Right angle bracket	Punctuation
+$	Dollar sign	Currency
+€	Euro sign	Currency
+£	Pound sign	Currency
+¥	Yen sign	Currency
+₱	Peso sign	Currency
+¢	Cent sign	Currency
+₩	Won sign	Currency
+₹	Indian rupee sign	Currency
+₽	Ruble sign	Currency
+₿	Bitcoin sign	Currency
+₫	Dong sign	Currency
+₴	Hryvnia sign	Currency
+₦	Naira sign	Currency
+₪	New sheqel sign	Currency
+₺	Turkish lira sign	Currency
+₡	Colon sign	Currency
+₲	Guarani sign	Currency
+₵	Cedi sign	Currency
+₸	Tenge sign	Currency
+฿	Thai currency symbol baht	Currency
+¤	Currency sign	Currency
++	Plus sign	Math
+−	Minus sign	Math
+×	Multiplication sign	Math
+÷	Division sign	Math
+=	Equals sign	Math
+≠	Not equal to	Math
+≈	Almost equal to	Math
+±	Plus-minus sign	Math
+∓	Minus-or-plus sign	Math
+<	Less-than sign	Math
+>	Greater-than sign	Math
+≤	Less-than or equal to	Math
+≥	Greater-than or equal to	Math
+∞	Infinity	Math
+√	Square root	Math
+∛	Cube root	Math
+∑	N-ary summation	Math
+∏	N-ary product	Math
+∫	Integral	Math
+∂	Partial differential	Math
+∆	Increment	Math
+∇	Nabla	Math
+∈	Element of	Math
+∉	Not an element of	Math
+∋	Contains as member	Math
+⊂	Subset of	Math
+⊃	Superset of	Math
+⊆	Subset of or equal to	Math
+⊇	Superset of or equal to	Math
+∪	Union	Math
+∩	Intersection	Math
+∅	Empty set	Math
+∧	Logical and	Math
+∨	Logical or	Math
+¬	Not sign	Math
+∀	For all	Math
+∃	There exists	Math
+∴	Therefore	Math
+∵	Because	Math
+∝	Proportional to	Math
+∠	Angle	Math
+⊥	Up tack	Math
+∥	Parallel to	Math
+≡	Identical to	Math
+≅	Approximately equal to	Math
+∼	Tilde operator	Math
+¼	Vulgar fraction one quarter	Math
+½	Vulgar fraction one half	Math
+¾	Vulgar fraction three quarters	Math
+⅓	Vulgar fraction one third	Math
+⅔	Vulgar fraction two thirds	Math
+⅛	Vulgar fraction one eighth	Math
+⅜	Vulgar fraction three eighths	Math
+⅝	Vulgar fraction five eighths	Math
+⅞	Vulgar fraction seven eighths	Math
+%	Percent sign	Math
+°	Degree sign	Math
+µ	Micro sign	Math
+←	Leftwards arrow	Arrows
+↑	Upwards arrow	Arrows
+→	Rightwards arrow	Arrows
+↓	Downwards arrow	Arrows
+↔	Left right arrow	Arrows
+↕	Up down arrow	Arrows
+↖	North west arrow	Arrows
+↗	North east arrow	Arrows
+↘	South east arrow	Arrows
+↙	South west arrow	Arrows
+⇐	Leftwards double arrow	Arrows
+⇑	Upwards double arrow	Arrows
+⇒	Rightwards double arrow	Arrows
+⇓	Downwards double arrow	Arrows
+⇔	Left right double arrow	Arrows
+⇕	Up down double arrow	Arrows
+↩	Leftwards arrow with hook	Arrows
+↪	Rightwards arrow with hook	Arrows
+↰	Upwards arrow with tip leftwards	Arrows
+↱	Upwards arrow with tip rightwards	Arrows
+↲	Downwards arrow with tip leftwards	Arrows
+↳	Downwards arrow with tip rightwards	Arrows
+↵	Downwards arrow with corner leftwards	Arrows
+↺	Anticlockwise open circle arrow	Arrows
+↻	Clockwise open circle arrow	Arrows
+⟳	Clockwise gapped circle arrow	Arrows
+⟲	Anticlockwise gapped circle arrow	Arrows
+⇄	Rightwards arrow over leftwards arrow	Arrows
+⇅	Upwards arrow leftwards of downwards arrow	Arrows
+⇆	Leftwards arrow over rightwards arrow	Arrows
+⟵	Long leftwards arrow	Arrows
+⟶	Long rightwards arrow	Arrows
+⟷	Long left right arrow	Arrows
+➔	Heavy wide-headed rightwards arrow	Arrows
+➜	Heavy round-tipped rightwards arrow	Arrows
+➤	Black rightwards arrowhead	Arrows
+▲	Black up-pointing triangle	Arrows
+▼	Black down-pointing triangle	Arrows
+◀	Black left-pointing triangle	Arrows
+▶	Black right-pointing triangle	Arrows
+■	Black square	Shapes
+□	White square	Shapes
+▪	Black small square	Shapes
+▫	White small square	Shapes
+●	Black circle	Shapes
+○	White circle	Shapes
+◉	Fisheye	Shapes
+◎	Bullseye	Shapes
+◆	Black diamond	Shapes
+◇	White diamond	Shapes
+◈	White diamond containing black small diamond	Shapes
+△	White up-pointing triangle	Shapes
+▽	White down-pointing triangle	Shapes
+◁	White left-pointing triangle	Shapes
+▷	White right-pointing triangle	Shapes
+★	Black star	Shapes
+☆	White star	Shapes
+✦	Black four pointed star	Shapes
+✧	White four pointed star	Shapes
+✶	Six pointed black star	Shapes
+✱	Heavy asterisk	Shapes
+♠	Black spade suit	Shapes
+♣	Black club suit	Shapes
+♥	Black heart suit	Shapes
+♦	Black diamond suit	Shapes
+♡	White heart suit	Shapes
+♢	White diamond suit	Shapes
+░	Light shade	Shapes
+▒	Medium shade	Shapes
+▓	Dark shade	Shapes
+█	Full block	Shapes
+▁	Lower one eighth block	Shapes
+▂	Lower one quarter block	Shapes
+▃	Lower three eighths block	Shapes
+▄	Lower half block	Shapes
+▅	Lower five eighths block	Shapes
+▆	Lower three quarters block	Shapes
+▇	Lower seven eighths block	Shapes
+─	Box drawings light horizontal	Shapes
+│	Box drawings light vertical	Shapes
+┌	Box drawings light down and right	Shapes
+┐	Box drawings light down and left	Shapes
+└	Box drawings light up and right	Shapes
+┘	Box drawings light up and left	Shapes
+├	Box drawings light vertical and right	Shapes
+┤	Box drawings light vertical and left	Shapes
+┬	Box drawings light down and horizontal	Shapes
+┴	Box drawings light up and horizontal	Shapes
+┼	Box drawings light vertical and horizontal	Shapes
+═	Box drawings double horizontal	Shapes
+║	Box drawings double vertical	Shapes
+╔	Box drawings double down and right	Shapes
+╗	Box drawings double down and left	Shapes
+╚	Box drawings double up and right	Shapes
+╝	Box drawings double up and left	Shapes
+✓	Check mark	Marks
+✔	Heavy check mark	Marks
+✗	Ballot x	Marks
+✘	Heavy ballot x	Marks
+☐	Ballot box	Marks
+☑	Ballot box with check	Marks
+☒	Ballot box with x	Marks
+♩	Quarter note	Marks
+♪	Eighth note	Marks
+♫	Beamed eighth notes	Marks
+♬	Beamed sixteenth notes	Marks
+♭	Music flat sign	Marks
+♮	Music natural sign	Marks
+♯	Music sharp sign	Marks
+☀	Black sun with rays	Marks
+☁	Cloud	Marks
+☂	Umbrella	Marks
+☎	Black telephone	Marks
+☕	Hot beverage	Marks
+☺	White smiling face	Marks
+☻	Black smiling face	Marks
+♀	Female sign	Marks
+♂	Male sign	Marks
+⚠	Warning sign	Marks
+⚡	High voltage sign	Marks
+⚙	Gear	Marks
+⌘	Place of interest sign	Marks
+⌥	Option key	Marks
+⇧	Upwards white arrow	Marks
+⌃	Up arrowhead	Marks
+⏎	Return symbol	Marks
+⌫	Erase to the left	Marks
+⌦	Erase to the right	Marks
+⎋	Broken circle with northwest arrow	Marks
+⏏	Eject symbol	Marks
+À	Latin capital letter a with grave	Latin
+Á	Latin capital letter a with acute	Latin
+Â	Latin capital letter a with circumflex	Latin
+Ã	Latin capital letter a with tilde	Latin
+Ä	Latin capital letter a with diaeresis	Latin
+Å	Latin capital letter a with ring above	Latin
+Æ	Latin capital letter ae	Latin
+Ç	Latin capital letter c with cedilla	Latin
+È	Latin capital letter e with grave	Latin
+É	Latin capital letter e with acute	Latin
+Ê	Latin capital letter e with circumflex	Latin
+Ë	Latin capital letter e with diaeresis	Latin
+Ì	Latin capital letter i with grave	Latin
+Í	Latin capital letter i with acute	Latin
+Î	Latin capital letter i with circumflex	Latin
+Ï	Latin capital letter i with diaeresis	Latin
+Ð	Latin capital letter eth	Latin
+Ñ	Latin capital letter n with tilde	Latin
+Ò	Latin capital letter o with grave	Latin
+Ó	Latin capital letter o with acute	Latin
+Ô	Latin capital letter o with circumflex	Latin
+Õ	Latin capital letter o with tilde	Latin
+Ö	Latin capital letter o with diaeresis	Latin
+Ø	Latin capital letter o with stroke	Latin
+Œ	Latin capital ligature oe	Latin
+Š	Latin capital letter s with caron	Latin
+Ù	Latin capital letter u with grave	Latin
+Ú	Latin capital letter u with acute	Latin
+Û	Latin capital letter u with circumflex	Latin
+Ü	Latin capital letter u with diaeresis	Latin
+Ý	Latin capital letter y with acute	Latin
+Ÿ	Latin capital letter y with diaeresis	Latin
+Þ	Latin capital letter thorn	Latin
+ẞ	Latin capital letter sharp s	Latin
+Ž	Latin capital letter z with caron	Latin
+à	Latin small letter a with grave	Latin
+á	Latin small letter a with acute	Latin
+â	Latin small letter a with circumflex	Latin
+ã	Latin small letter a with tilde	Latin
+ä	Latin small letter a with diaeresis	Latin
+å	Latin small letter a with ring above	Latin
+æ	Latin small letter ae	Latin
+ç	Latin small letter c with cedilla	Latin
+è	Latin small letter e with grave	Latin
+é	Latin small letter e with acute	Latin
+ê	Latin small letter e with circumflex	Latin
+ë	Latin small letter e with diaeresis	Latin
+ì	Latin small letter i with grave	Latin
+í	Latin small letter i with acute	Latin
+î	Latin small letter i with circumflex	Latin
+ï	Latin small letter i with diaeresis	Latin
+ð	Latin small letter eth	Latin
+ñ	Latin small letter n with tilde	Latin
+ò	Latin small letter o with grave	Latin
+ó	Latin small letter o with acute	Latin
+ô	Latin small letter o with circumflex	Latin
+õ	Latin small letter o with tilde	Latin
+ö	Latin small letter o with diaeresis	Latin
+ø	Latin small letter o with stroke	Latin
+œ	Latin small ligature oe	Latin
+š	Latin small letter s with caron	Latin
+ß	Latin small letter sharp s	Latin
+ù	Latin small letter u with grave	Latin
+ú	Latin small letter u with acute	Latin
+û	Latin small letter u with circumflex	Latin
+ü	Latin small letter u with diaeresis	Latin
+ý	Latin small letter y with acute	Latin
+ÿ	Latin small letter y with diaeresis	Latin
+þ	Latin small letter thorn	Latin
+ž	Latin small letter z with caron	Latin
+ğ	Latin small letter g with breve	Latin
+ı	Latin small letter dotless i	Latin
+ł	Latin small letter l with stroke	Latin
+ń	Latin small letter n with acute	Latin
+ś	Latin small letter s with acute	Latin
+ź	Latin small letter z with acute	Latin
+ż	Latin small letter z with dot above	Latin
+č	Latin small letter c with caron	Latin
+ř	Latin small letter r with caron	Latin
+ě	Latin small letter e with caron	Latin
+ů	Latin small letter u with ring above	Latin
+ő	Latin small letter o with double acute	Latin
+ű	Latin small letter u with double acute	Latin
+Α	Greek capital letter alpha	Greek
+Β	Greek capital letter beta	Greek
+Γ	Greek capital letter gamma	Greek
+Δ	Greek capital letter delta	Greek
+Ε	Greek capital letter epsilon	Greek
+Ζ	Greek capital letter zeta	Greek
+Η	Greek capital letter eta	Greek
+Θ	Greek capital letter theta	Greek
+Ι	Greek capital letter iota	Greek
+Κ	Greek capital letter kappa	Greek
+Λ	Greek capital letter lamda	Greek
+Μ	Greek capital letter mu	Greek
+Ν	Greek capital letter nu	Greek
+Ξ	Greek capital letter xi	Greek
+Ο	Greek capital letter omicron	Greek
+Π	Greek capital letter pi	Greek
+Ρ	Greek capital letter rho	Greek
+Σ	Greek capital letter sigma	Greek
+Τ	Greek capital letter tau	Greek
+Υ	Greek capital letter upsilon	Greek
+Φ	Greek capital letter phi	Greek
+Χ	Greek capital letter chi	Greek
+Ψ	Greek capital letter psi	Greek
+Ω	Greek capital letter omega	Greek
+α	Greek small letter alpha	Greek
+β	Greek small letter beta	Greek
+γ	Greek small letter gamma	Greek
+δ	Greek small letter delta	Greek
+ε	Greek small letter epsilon	Greek
+ζ	Greek small letter zeta	Greek
+η	Greek small letter eta	Greek
+θ	Greek small letter theta	Greek
+ι	Greek small letter iota	Greek
+κ	Greek small letter kappa	Greek
+λ	Greek small letter lamda	Greek
+μ	Greek small letter mu	Greek
+ν	Greek small letter nu	Greek
+ξ	Greek small letter xi	Greek
+ο	Greek small letter omicron	Greek
+π	Greek small letter pi	Greek
+ρ	Greek small letter rho	Greek
+σ	Greek small letter sigma	Greek
+ς	Greek small letter final sigma	Greek
+τ	Greek small letter tau	Greek
+υ	Greek small letter upsilon	Greek
+φ	Greek small letter phi	Greek
+χ	Greek small letter chi	Greek
+ψ	Greek small letter psi	Greek
+ω	Greek small letter omega	Greek

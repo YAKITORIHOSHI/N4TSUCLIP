@@ -4,9 +4,14 @@ mod app;
 mod clipboard;
 mod dashboard;
 mod desktop;
+mod hotkey;
+mod panel;
+mod paste;
 mod theme;
 mod update;
 mod vault;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -22,6 +27,8 @@ struct Options {
     directory: PathBuf,
     port: u16,
     background: bool,
+    /// Open the quick panel, in the running app when there is one.
+    panel: bool,
     startup_args: Vec<String>,
     /// The profile opens only after the user unlocks it.
     needs_unlock: bool,
@@ -42,12 +49,14 @@ impl Options {
         let mut directory = project.data_local_dir().to_path_buf();
         let mut port = DEFAULT_PORT;
         let mut background = false;
+        let mut panel = false;
         let mut startup_args = Vec::new();
         let mut update_result = None;
         let mut args = std::env::args_os().skip(1);
         while let Some(argument) = args.next() {
             match argument.to_str() {
                 Some("--background") => background = true,
+                Some("--panel") => panel = true,
                 Some("--data-dir") => {
                     directory = PathBuf::from(args.next().context("--data-dir requires a path")?);
                     directory = std::path::absolute(&directory)?;
@@ -64,7 +73,7 @@ impl Options {
                 }
                 Some("--help" | "-h") => {
                     println!(
-                        "N4TSUCLIP\n\nUsage: n4tsuclip [--background] [--port PORT] [--data-dir DIRECTORY] [--version]"
+                        "N4TSUCLIP\n\nUsage: n4tsuclip [--background] [--panel] [--port PORT] [--data-dir DIRECTORY] [--version]"
                     );
                     return Ok(Launch::Done);
                 }
@@ -91,7 +100,8 @@ impl Options {
         Ok(Launch::App(Self {
             directory,
             port,
-            background,
+            background: background || panel,
+            panel,
             startup_args,
             needs_unlock: false,
             update_result,
@@ -119,7 +129,9 @@ fn run() -> Result<()> {
         Launch::Update(plan) => return update::apply(&plan),
         Launch::Done => return Ok(()),
     };
-    let Some(_lock) = desktop::instance_lock(&options.directory, options.background)? else {
+    let Some(_lock) =
+        desktop::instance_lock(&options.directory, options.background, options.panel)?
+    else {
         return Ok(());
     };
     #[cfg(target_os = "linux")]

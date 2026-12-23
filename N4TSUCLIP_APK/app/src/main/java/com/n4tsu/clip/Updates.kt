@@ -1,19 +1,21 @@
 package com.n4tsu.clip
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
-import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import androidx.core.net.toUri
 
 internal data class Update(val version: String, val file: File)
 
@@ -35,8 +37,11 @@ internal class Updates(private val context: Context) {
 
     fun allowed() = Build.VERSION.SDK_INT < 26 || context.packageManager.canRequestPackageInstalls()
 
-    fun permission() = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+    @RequiresApi(Build.VERSION_CODES.O)
+    fun permission() = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+        "package:${context.packageName}".toUri())
 
+    @SuppressLint("RequestInstallPackagesPolicy")
     suspend fun install(update: Update) = withContext(Dispatchers.IO) {
         status.value = null
         val installer = context.packageManager.packageInstaller

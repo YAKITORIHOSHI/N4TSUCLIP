@@ -5,7 +5,8 @@ use std::{
     io::{Cursor, Read},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -16,13 +17,17 @@ use jni::{
     sys::jboolean,
 };
 use n4tsuclip_core::{
-    ConversationContent, DEFAULT_PORT, Direction, Event, Item, Kind, Lan, MAX_FILE_BYTES,
-    OnlineAction, REACTIONS, Store, check_for_update, decode_attachment, decode_png,
-    download_update, is_svg, parse_endpoint, preview_text, render_svg,
+    ClipKinds, ConversationContent, DEFAULT_PORT, Direction, Event, Item, Kind, Lan,
+    MAX_FILE_BYTES, OnlineAction, REACTIONS, Store, check_for_update, decode_attachment,
+    decode_picture, decode_png, download_update, is_svg, now, parse_endpoint, preview_text,
+    render_svg,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::broadcast::{Receiver, error::TryRecvError};
+use tokio::sync::broadcast::{
+    Receiver,
+    error::{RecvError, TryRecvError},
+};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -30,11 +35,27 @@ struct Session {
     store: Arc<Store>,
     lan: Lan,
     events: Receiver<Event>,
-    pending_clip: Option<(i64, Uuid)>,
+    pending_clip: Option<PendingClip>,
+    notice: Option<String>,
     lan_allowed: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PendingClip {
+    row: i64,
+    peer: Uuid,
+    kind: Kind,
+}
+
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+/// Counts what the background service should look at, so it can sleep in between.
+static NEWS: (Mutex<i64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+fn announce() {
+    *NEWS.0.lock().expect("news count") += 1;
+    NEWS.1.notify_all();
+}
 
 fn session() -> Result<MutexGuard<'static, Option<Session>>> {
     SESSION
@@ -86,10 +107,25 @@ enum Request {
         text: String,
         attachment: Option<Attachment>,
     },
+    PeerClips {
+        peer: Uuid,
+        text: bool,
+        images: bool,
+        files: bool,
+    },
+    Pause {
+        seconds: i64,
+    },
+    /// What the background service needs while the app is closed.
+    Background,
+    /// Nobody looks at the app, so connections need less attention.
+    Rest,
     Clip {
         peer: Option<Uuid>,
         text: Option<String>,
         path: Option<PathBuf>,
+        /// The name of a copied file. Pictures go without one.
+        name: Option<String>,
     },
     ReadText {
         row: i64,
@@ -146,11 +182,32 @@ impl Session {
                 settings.sync = enabled;
                 self.store.set_settings(settings)?;
                 self.lan.wake_outbox();
+                announce();
             }
             Request::PeerSync { peer, send, apply } => {
                 self.store.set_peer_sync(peer, send, apply)?;
                 self.lan.wake_outbox();
             }
+            Request::PeerClips {
+                peer,
+                text,
+                images,
+                files,
+            } => {
+                let clips = ClipKinds {
+                    text,
+                    images,
+                    files,
+                };
+                self.store.set_peer_clips(peer, clips)?;
+                self.lan.wake_outbox();
+            }
+            Request::Pause { seconds } => {
+                self.store.pause_sync(seconds)?;
+                announce();
+            }
+            Request::Rest => self.lan.rest(true),
+            Request::Background => return self.background(),
             Request::Forget { peer } => self.store.forget(peer)?,
             Request::ReceivedMediaSources => {
                 let sources = self
@@ -178,19 +235,29 @@ impl Session {
                     .queue_items(peer, &items.iter().collect::<Vec<_>>())?;
                 self.lan.wake_outbox();
             }
-            Request::Clip { peer, text, path } => {
-                let item = if let Some(path) = path {
-                    Item::png(as_png(&read_file(&path)?)?)?
+            Request::Clip {
+                peer,
+                text,
+                path,
+                name,
+            } => {
+                let item = if let (Some(path), Some(name)) = (&path, &name) {
+                    Item::file(name, read_file(path)?)?
+                } else if let Some(path) = path {
+                    Item::picture(decode_picture(&read_file(&path)?)?)?
                 } else {
                     Item::text(Kind::Text, text.context("Copy text or an image first")?)?
                 };
-                if let Some(peer) = peer {
+                let devices = if let Some(peer) = peer {
                     self.store.queue(peer, &item)?;
+                    1
                 } else {
-                    let (_, skipped) = self.store.capture(&item)?;
+                    let (queued, skipped) = self.store.capture(&item)?;
                     ensure!(skipped == 0, "The outbox is full");
-                }
+                    queued
+                };
                 self.lan.wake_outbox();
+                return Ok(json!({ "devices": devices, "sync": self.store.settings()?.sync }));
             }
             Request::ReadText { row } => {
                 let item = self.store.item(row)?;
@@ -201,8 +268,10 @@ impl Session {
                 return Ok(json!({ "text": std::str::from_utf8(item.data())? }));
             }
             Request::Applied { row } => {
-                if self.pending_clip.is_some_and(|(pending, _)| pending == row) {
+                if self.pending_clip.is_some_and(|clip| clip.row == row) {
                     self.pending_clip = None;
+                    self.store.mark_applied(row)?;
+                    self.lan.waker().statuses();
                 }
             }
             Request::Export { row, path, png } => {
@@ -243,7 +312,10 @@ impl Session {
                 ensure!(item.kind() == Kind::File, "Attachment is unavailable");
                 return Ok(document::blocks(&preview_text(item.data())));
             }
-            Request::Reconnect => self.lan.reconnect(),
+            Request::Reconnect => {
+                self.lan.rest(false);
+                self.lan.reconnect();
+            }
             Request::AutoUpdate { enabled } => {
                 let mut settings = self.store.settings()?;
                 settings.auto_update = enabled;
@@ -253,30 +325,88 @@ impl Session {
         Ok(json!({}))
     }
 
-    fn poll(&mut self, peer: Option<Uuid>, history: bool, focused: bool) -> Result<Value> {
-        let settings = self.store.settings()?;
-        let peers = self.store.peers()?;
-        let mut notice = None;
+    fn read_events(&mut self) -> Result<()> {
+        if self.store.resume_sync_if_due()? {
+            self.lan.wake_outbox();
+        }
         loop {
             match self.events.try_recv() {
                 Ok(Event::Incoming {
-                    row, peer, kind, ..
-                }) if kind.is_clipboard() && settings.sync => {
-                    if peers
-                        .iter()
-                        .any(|saved| saved.device.id == peer && saved.apply_copies)
-                    {
-                        self.pending_clip = Some((row, peer));
+                    row,
+                    peer,
+                    kind,
+                    clipboard: true,
+                    ..
+                }) => {
+                    let clip = PendingClip { row, peer, kind };
+                    if self.clip_form(clip)?.is_some() {
+                        self.pending_clip = Some(clip);
                     }
                 }
-                Ok(Event::Paired(name)) => notice = Some(format!("Paired with {name}")),
+                Ok(Event::Paired(name)) => self.notice = Some(format!("Paired with {name}")),
                 Ok(Event::PairFailed(message) | Event::ServiceError(message)) => {
-                    notice = Some(message)
+                    self.notice = Some(message)
                 }
                 Ok(_) | Err(TryRecvError::Lagged(_)) => {}
                 Err(_) => break,
             }
         }
+        Ok(())
+    }
+
+    /// Describes how a received copy goes on the clipboard, or nothing when it may not.
+    fn clip_form(&self, clip: PendingClip) -> Result<Option<Value>> {
+        let PendingClip { row, peer, kind } = clip;
+        if self.store.applies(peer, kind)? {
+            let name = if kind == Kind::File {
+                self.store.item(row)?.file_name().map(str::to_owned)
+            } else {
+                None
+            };
+            return Ok(Some(
+                json!({ "row": row, "image": kind == Kind::Image, "file": name }),
+            ));
+        }
+        // This device takes pictures from the other one but no files.
+        if kind == Kind::File && self.store.applies(peer, Kind::Image)? {
+            let file = self.store.item(row)?;
+            if decode_attachment(file.data()).is_ok() {
+                return Ok(Some(json!({ "row": row, "image": true, "file": null })));
+            }
+        }
+        Ok(None)
+    }
+
+    fn next_clip(&mut self) -> Option<Value> {
+        let form = self.clip_form(self.pending_clip?).ok().flatten();
+        if form.is_none() {
+            self.pending_clip = None;
+        }
+        form
+    }
+
+    fn background(&mut self) -> Result<Value> {
+        self.lan.rest(true);
+        self.read_events()?;
+        let settings = self.store.settings()?;
+        let sources = self
+            .store
+            .peers()?
+            .into_iter()
+            .filter(|peer| peer.apply_copies)
+            .map(|peer| peer.device.name)
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "apply": self.next_clip(), "sync": settings.sync, "paused_until": settings.paused_until,
+            "sources": sources, "queued": self.store.stats()?.queued,
+        }))
+    }
+
+    fn poll(&mut self, peer: Option<Uuid>, history: bool, focused: bool) -> Result<Value> {
+        self.read_events()?;
+        let settings = self.store.settings()?;
+        let peers = self.store.peers()?;
+        let notice = self.notice.take();
         let addresses = self.lan.status();
         let endpoints = addresses
             .interfaces
@@ -296,6 +426,7 @@ impl Session {
                 "online": self.lan.presence(id).is_some_and(|status| status.reachable),
                 "cloud_route": saved.is_online_peer(),
                 "send": saved.send_copies, "apply": saved.apply_copies,
+                "text": saved.clips.text, "images": saved.clips.images, "files": saved.clips.files,
                 "preview": summary.map(|entry| entry.preview.as_str()),
                 "unread": summary.is_some_and(|entry| entry.unread),
                 "status": summary.filter(|entry| entry.outgoing).map(|entry| format!("{:?}", entry.state)),
@@ -342,26 +473,23 @@ impl Session {
                 }));
             }
         }
-        let mut apply = None;
-        if let Some((row, peer)) = self.pending_clip {
-            let enabled = settings.sync
-                && peers
-                    .iter()
-                    .any(|saved| saved.device.id == peer && saved.apply_copies);
-            if !enabled {
-                self.pending_clip = None;
-            } else if focused {
-                match self.store.item(row) {
-                    Ok(item) => {
-                        apply = Some(json!({"row": row, "image": item.kind() == Kind::Image}))
-                    }
-                    Err(_) => self.pending_clip = None,
-                }
-            }
-        }
+        let apply = if focused { self.next_clip() } else { None };
+        let last_copy = self
+            .store
+            .last_copy()?
+            .filter(|copy| now() - copy.at < 24 * 3600)
+            .map(|copy| {
+                let devices = copy.devices.iter().map(|device| {
+                    json!({
+                        "name": device.name, "delivered": device.delivered, "applied": device.applied,
+                    })
+                });
+                json!({ "text": copy.preview, "at": copy.at, "devices": devices.collect::<Vec<_>>() })
+            });
         Ok(json!({
             "devices": devices, "endpoints": endpoints, "requests": requests, "peer": peer, "messages": messages,
             "clips": clips, "sync": settings.sync, "auto_update": settings.auto_update, "notice": notice, "apply": apply,
+            "paused_until": settings.paused_until, "last_copy": last_copy,
             "account": self.lan.online_status(),
             "reactions": REACTIONS,
         }))
@@ -379,7 +507,7 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
 
 fn as_png(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut png = Cursor::new(Vec::new());
-    decode_attachment(bytes)?.write_to(&mut png, image::ImageFormat::Png)?;
+    decode_picture(bytes)?.write_to(&mut png, image::ImageFormat::Png)?;
     Ok(png.into_inner())
 }
 
@@ -418,11 +546,26 @@ pub extern "system" fn Java_com_n4tsu_clip_Native_start<'a>(
                     Lan::start_online_only(Arc::clone(&store))?
                 };
                 let events = lan.subscribe();
+                let mut arrivals = lan.subscribe();
+                // Ends together with the session.
+                std::thread::spawn(move || {
+                    loop {
+                        match arrivals.blocking_recv() {
+                            Ok(Event::Incoming {
+                                clipboard: true, ..
+                            })
+                            | Err(RecvError::Lagged(_)) => announce(),
+                            Ok(_) => {}
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                });
                 *session = Some(Session {
                     store,
                     lan,
                     events,
                     pending_clip: None,
+                    notice: None,
                     lan_allowed,
                 });
             }
@@ -450,6 +593,23 @@ pub extern "system" fn Java_com_n4tsu_clip_Native_request<'a>(
         env.new_string(reply(result))
     })
     .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// Blocks until the count of news differs from `seen`, or the time is up. Returns the count.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_n4tsu_clip_Native_await<'a>(
+    _: EnvUnowned<'a>,
+    _: JObject<'a>,
+    seen: i64,
+    seconds: i64,
+) -> i64 {
+    let time = Duration::from_secs(seconds.max(1) as u64);
+    let news = NEWS.0.lock().expect("news count");
+    let (news, _) = NEWS
+        .1
+        .wait_timeout_while(news, time, |count| *count == seen)
+        .expect("news count");
+    *news
 }
 
 #[unsafe(no_mangle)]

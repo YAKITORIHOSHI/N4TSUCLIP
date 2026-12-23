@@ -11,6 +11,8 @@ jobs:
     env:
       N4TSUCLIP_SUPABASE_URL: ${{ vars.N4TSUCLIP_SUPABASE_URL }}
       N4TSUCLIP_SUPABASE_PUBLISHABLE_KEY: ${{ vars.N4TSUCLIP_SUPABASE_PUBLISHABLE_KEY }}
+      # Kept out of the source. People can still extract it from a released app.
+      N4TSUCLIP_GIPHY_KEY: ${{ secrets.N4TSUCLIP_GIPHY_KEY }}
     strategy:
       fail-fast: false
       matrix:
@@ -138,3 +140,20 @@ jobs:
             $result = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn /norestart" -Wait -PassThru
             if ($result.ExitCode -ne 0 -or (Test-Path $exe)) { throw 'MSI uninstall failed.' }
           }
+
+  # Win+V needs a real Windows session, so this drives the app like a person would.
+  windows-panel:
+    needs: desktop
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: WINDOWS.exe
+      - shell: pwsh
+        run: ./packaging/windows/test-panel.ps1 ./WINDOWS.exe
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: panel-screenshots
+          path: panel-*.png

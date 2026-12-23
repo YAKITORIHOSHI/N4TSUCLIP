@@ -1,5 +1,6 @@
 package com.n4tsu.clip
 
+import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -32,6 +33,9 @@ internal object Native {
 
     external fun start(path: String, name: String, key: ByteArray, lanAllowed: Boolean): String
     external fun request(command: String): String
+
+    /** Blocks until something new arrived for the clipboard since `seen`, or the time is up. */
+    external fun await(seen: Long, seconds: Long): Long
     external fun thumbnail(row: Long): ByteArray
     external fun update(folder: String): String
 }
@@ -63,10 +67,10 @@ internal fun JSONObject.reactions(): List<Pair<String, String>> {
 }
 
 internal data class DraftFile(val file: File, val name: String)
-internal data class NewClip(val text: String?, val image: Uri?)
+internal data class NewClip(val text: String? = null, val image: Uri? = null, val file: Uri? = null)
 
 internal class DeviceFiles(private val context: Context) {
-    val clipboard = context.getSystemService(ClipboardManager::class.java)
+    val clipboard: ClipboardManager = context.getSystemService(ClipboardManager::class.java)
     private val staged = File(context.cacheDir, "staging")
     private val shared = File(context.cacheDir, "clipboard")
 
@@ -80,7 +84,7 @@ internal class DeviceFiles(private val context: Context) {
         }
         val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000
         for (folder in listOf(staged, shared)) {
-            folder.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
+            folder.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.deleteRecursively() }
         }
     }
 
@@ -95,14 +99,28 @@ internal class DeviceFiles(private val context: Context) {
             description.extras?.getBoolean(SENSITIVE) == true
         ) return null
         val image = description.hasMimeType("image/*")
-        if (!image && (imagesOnly || !description.hasMimeType("text/*"))) return null
+        if (!image && imagesOnly) return null
         val clip = clipboard.primaryClip ?: return null
         if (clip.itemCount != 1) return null
         val extras = clip.description.extras
         if (extras?.getBoolean(OWN_CLIP) == true || extras?.getBoolean(SENSITIVE) == true) return null
         val item = clip.getItemAt(0)
-        return if (image) item.uri?.takeIf { it.scheme == "content" }?.let { NewClip(null, it) }
-        else item.text?.toString()?.takeIf { it.isNotEmpty() }?.let { NewClip(it, null) }
+        val uri = item.uri?.takeIf { it.scheme == "content" }
+        if (image) return uri?.let { NewClip(image = it) }
+        val text = item.text?.toString()?.takeIf { it.isNotEmpty() }
+        return if (text != null) NewClip(text) else uri?.let { NewClip(file = it) }
+    }
+
+    /** Sends a copy to the devices that receive copies from this one. */
+    suspend fun share(clip: NewClip): JSONObject {
+        if (clip.text != null) return call("clip", "text" to clip.text)
+        val draft = if (clip.image != null) stage(clip.image, clipboardImageName(clip.image))
+            else stage(checkNotNull(clip.file))
+        return try {
+            call("clip", "path" to draft.file.absolutePath, "name" to draft.name.takeIf { clip.file != null })
+        } finally {
+            draft.file.delete()
+        }
     }
 
     fun clipboardImageName(uri: Uri): String {
@@ -138,8 +156,17 @@ internal class DeviceFiles(private val context: Context) {
         }
     }
 
-    suspend fun copyItem(row: Long, image: Boolean, canWrite: () -> Boolean): Boolean {
-        val clip = if (image) {
+    /** `fileName` puts a received file on the clipboard, so other apps can paste it. */
+    suspend fun copyItem(row: Long, image: Boolean, fileName: String? = null, canWrite: () -> Boolean): Boolean {
+        val clip = if (fileName != null) {
+            withContext(Dispatchers.IO) {
+                val folder = File(shared, "file-$row").apply { mkdirs() }
+                val file = File(folder, fileName)
+                call("export", "row" to row, "path" to file.absolutePath, "png" to false)
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.clipboard", file)
+                ClipData.newUri(context.contentResolver, fileName, uri)
+            }
+        } else if (image) {
             withContext(Dispatchers.IO) {
                 shared.mkdirs()
                 val file = File.createTempFile("clip-", ".png", shared)
@@ -165,6 +192,8 @@ internal class DeviceFiles(private val context: Context) {
 
     fun copyInvite(invite: String) = writeClip(ClipData.newPlainText("N4TSUCLIP invite", invite), true)
 
+    // Android Studio suggests `primaryClip = clip`, but Kotlin only lets that property be read.
+    @Suppress("UsePropertyAccessSyntax")
     private fun writeClip(clip: ClipData, sensitive: Boolean) {
         clip.description.extras = PersistableBundle().apply {
             putBoolean(OWN_CLIP, true)
@@ -209,6 +238,8 @@ internal fun draftThumbnail(file: File) = BitmapFactory.Options().let { options 
 
 private const val CACHE_KEY = "n4tsuclip.database"
 
+// The KTX edit block drops the result of commit(), and a key that was not saved must stop here.
+@SuppressLint("UseKtx")
 @Synchronized
 private fun cacheKey(context: Context, existingProfile: Boolean): ByteArray {
     val prefs = context.getSharedPreferences("database-key", Context.MODE_PRIVATE)

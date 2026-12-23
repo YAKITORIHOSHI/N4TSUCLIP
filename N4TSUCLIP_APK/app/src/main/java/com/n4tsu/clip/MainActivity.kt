@@ -1,10 +1,8 @@
 package com.n4tsu.clip
 
 import android.content.ClipboardManager
-import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.wifi.WifiManager
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -49,11 +47,14 @@ import androidx.compose.ui.unit.dp
 import com.n4tsu.clip.ui.theme.N4TSUCLIPTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import kotlin.concurrent.thread
+import kotlin.time.Duration.Companion.milliseconds
 
-private const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
+internal const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
 
 class MainActivity : ComponentActivity() {
     private var focused by mutableStateOf(false)
@@ -67,13 +68,15 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         val files = DeviceFiles(applicationContext)
         val updates = Updates(applicationContext)
-        setContent { N4TSUCLIPTheme { MobileApp(files, updates) } }
+        val background = BackgroundSync(applicationContext)
+        setContent { N4TSUCLIPTheme { MobileApp(files, updates, background) } }
     }
 
     override fun onResume() {
         super.onResume()
         refreshPermission()
         active = true
+        visible.value = true
         multicast = runCatching {
             applicationContext.getSystemService(WifiManager::class.java)
                 .createMulticastLock("N4TSUCLIP").apply { acquire() }
@@ -82,9 +85,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         active = false
+        visible.value = false
         multicast?.release()
         multicast = null
         super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        thread { runCatching { Native.request("""{"op":"rest"}""") } }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -93,11 +102,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshPermission() {
-        allowed = Build.VERSION.SDK_INT < 37 || checkSelfPermission(LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+        allowed = localNetworkAllowed(this)
+    }
+
+    companion object {
+        /** The background service leaves received copies to this window while it shows. */
+        internal val visible = MutableStateFlow(false)
     }
 
     @Composable
-    private fun MobileApp(files: DeviceFiles, updates: Updates) {
+    private fun MobileApp(files: DeviceFiles, updates: Updates, background: BackgroundSync) {
         val scope = rememberCoroutineScope()
         val snackbar = remember { SnackbarHostState() }
         var screen by rememberSaveable { mutableStateOf("Chats") }
@@ -119,6 +133,20 @@ class MainActivity : ComponentActivity() {
         val canRead = active && focused && started
         val chatPeer = peer.takeIf { screen == "Chats" }
         val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { refreshPermission() }
+        // The service also runs without this permission. Android then hides its notification.
+        val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+        var receiveClosed by remember { mutableStateOf(background.enabled) }
+        val syncing = sync || snapshot.optLong("paused_until") > 0
+
+        LaunchedEffect(started, active, snapshot.has("sync"), syncing, receiveClosed) {
+            if (started && active && snapshot.has("sync")) background.update(syncing)
+        }
+
+        fun askToNotify() {
+            if (receiveClosed && SyncService.needsPermission(this)) {
+                notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
 
         fun notice(message: String) {
             scope.launch { snackbar.showSnackbar(message, withDismissAction = true) }
@@ -206,7 +234,7 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(started, active, autoUpdate) {
             if (!started || !active || !autoUpdate) return@LaunchedEffect
             while (isActive && update == null) {
-                delay(4_000)
+                delay(4_000.milliseconds)
                 // Without a connection, the next opening tries again.
                 try {
                     update = updates.find()
@@ -214,7 +242,7 @@ class MainActivity : ComponentActivity() {
                     throw cancelled
                 } catch (_: Exception) {
                 }
-                delay(6 * 60 * 60 * 1000L)
+                delay((6 * 60 * 60 * 1000L).milliseconds)
             }
         }
 
@@ -230,7 +258,7 @@ class MainActivity : ComponentActivity() {
                         val row = clip.getLong("row")
                         if (focused && active) {
                             handle {
-                                if (files.copyItem(row, clip.getBoolean("image")) { focused && active }) {
+                                if (files.copyItem(row, clip.getBoolean("image"), clip.optionalString("file")) { focused && active }) {
                                     call("applied", "row" to row)
                                 }
                             }
@@ -241,7 +269,7 @@ class MainActivity : ComponentActivity() {
                 } catch (failure: Exception) {
                     error = failure.localizedMessage ?: "Could not read the session"
                 }
-                delay(650)
+                delay(650.milliseconds)
             }
         }
 
@@ -253,7 +281,7 @@ class MainActivity : ComponentActivity() {
 
         LaunchedEffect(canRead, revision, sync, chatPeer) {
             if (!canRead) return@LaunchedEffect
-            delay(120)
+            delay(120.milliseconds)
             handle {
                 val current = files.revision(revision)
                 val previous = lastClip
@@ -262,7 +290,7 @@ class MainActivity : ComponentActivity() {
                 val clip = files.readClipboard(imagesOnly = !sync) ?: return@handle
                 val image = clip.image
                 if (image == null) {
-                    if (sync) call("clip", "text" to clip.text)
+                    if (sync) files.share(clip)
                 } else {
                     val file = files.stage(image, files.clipboardImageName(image))
                     var kept = false
@@ -340,7 +368,7 @@ class MainActivity : ComponentActivity() {
                             retry = { runAction { call("retry") } },
                         )
                     }
-                    "Clipboard" -> ClipboardPane(devices, snapshot.entries("clips")) { row, image ->
+                    "Clipboard" -> ClipboardPane(devices, snapshot.entries("clips"), snapshot.optJSONObject("last_copy")) { row, image ->
                         runAction {
                             if (files.copyItem(row, image) { focused && active }) notice("Copied")
                         }
@@ -350,6 +378,17 @@ class MainActivity : ComponentActivity() {
                         sync = { enabled -> runAction {
                             lastClip = files.revision(revision)
                             call("sync", "enabled" to enabled)
+                            if (enabled) askToNotify()
+                        } },
+                        pause = { minutes -> runAction { call("pause", "seconds" to minutes * 60) } },
+                        background = receiveClosed,
+                        receiveInBackground = { enabled ->
+                            background.enabled = enabled
+                            receiveClosed = enabled
+                            if (sync) askToNotify()
+                        },
+                        clips = { id, text, images, included -> runAction {
+                            call("peer_clips", "peer" to id, "text" to text, "images" to images, "files" to included)
                         } },
                         update = { id, send, apply -> runAction { call("peer_sync", "peer" to id, "send" to send, "apply" to apply) } },
                         forget = { id -> runAction { call("forget", "peer" to id) } },
@@ -406,7 +445,7 @@ class MainActivity : ComponentActivity() {
                 answering = id
                 scope.launch {
                     handle { call("confirm", "id" to id, "accepted" to accept) }
-                    delay(900)
+                    delay(900.milliseconds)
                     answering = null
                 }
             }

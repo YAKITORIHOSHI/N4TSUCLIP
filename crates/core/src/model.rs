@@ -15,6 +15,7 @@ pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 12_000_000;
+pub(crate) const MAX_SIDE: u32 = 8192;
 pub const EMOJI_CATALOG: &str = include_str!("../assets/emoji.tsv");
 pub const REACTIONS: &[(&str, &str)] = &[
     ("❤", "Love"),
@@ -143,10 +144,7 @@ impl Item {
             kind.label()
         );
         let preview = match kind {
-            Kind::Image => {
-                let decoded = decode_png(&data)?;
-                format!("PNG image · {} × {}", decoded.width(), decoded.height())
-            }
+            Kind::Image => image_preview(&decode_png(&data)?),
             Kind::Text | Kind::Message | Kind::Chat => {
                 let text = std::str::from_utf8(&data)?;
                 ensure!(
@@ -196,6 +194,10 @@ impl Item {
     pub fn file_name(&self) -> Option<&str> {
         (self.kind == Kind::File).then_some(&self.preview)
     }
+}
+
+pub(crate) fn image_preview(image: &DynamicImage) -> String {
+    format!("PNG image · {} × {}", image.width(), image.height())
 }
 
 pub(crate) fn valid_file_name(name: &str) -> bool {
@@ -250,8 +252,8 @@ pub fn decode_attachment(bytes: &[u8]) -> Result<DynamicImage> {
 
 fn image_limits() -> Limits {
     let mut limits = Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
     limits.max_alloc = Some(128 * 1024 * 1024);
     limits
 }
@@ -287,6 +289,37 @@ pub(crate) fn valid_name(name: &str) -> bool {
         })
 }
 
+/// What copies include for one paired device, in both directions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipKinds {
+    pub text: bool,
+    pub images: bool,
+    pub files: bool,
+}
+
+impl ClipKinds {
+    pub fn allows(self, kind: Kind) -> bool {
+        match kind {
+            Kind::Text => self.text,
+            Kind::Image => self.images,
+            Kind::File => self.files,
+            Kind::Message | Kind::Chat => false,
+        }
+    }
+
+    pub(crate) fn bits(self) -> i64 {
+        i64::from(self.text) | i64::from(self.images) << 1 | i64::from(self.files) << 2
+    }
+
+    pub(crate) fn from_bits(bits: i64) -> Self {
+        Self {
+            text: bits & 1 != 0,
+            images: bits & 2 != 0,
+            files: bits & 4 != 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Peer {
     pub device: Device,
@@ -294,6 +327,7 @@ pub struct Peer {
     pub(crate) endpoint: Option<String>,
     pub send_copies: bool,
     pub apply_copies: bool,
+    pub clips: ClipKinds,
     pub(crate) public_key: [u8; 32],
     pub(crate) online: Option<(Uuid, Uuid)>,
 }
@@ -311,6 +345,43 @@ pub struct Settings {
     pub notifications: bool,
     pub close_to_tray: bool,
     pub auto_update: bool,
+    /// When a timed pause of clipboard sync ends. Zero without one.
+    pub paused_until: i64,
+    /// The panel shortcut: Win+V on Windows and Super+Z on Linux.
+    pub quick_panel: bool,
+    /// Keep new copies in the local history while sync is paused.
+    pub keep_history: bool,
+    /// Insert a panel choice into the app in use. `None` follows the platform.
+    pub auto_paste: Option<bool>,
+}
+
+/// A clipboard item as the quick panel lists it, once per content.
+#[derive(Clone, Debug)]
+pub struct PanelClip {
+    pub row: i64,
+    pub kind: Kind,
+    pub text: String,
+    /// The device it came from, or `None` for this one.
+    pub from: Option<String>,
+    pub at: i64,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PickKind {
+    Emoji,
+    Kaomoji,
+    Symbol,
+    /// Holds the GIPHY id. The picture itself is never stored.
+    Gif,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pick {
+    pub kind: PickKind,
+    pub value: String,
+    pub label: String,
+    pub favorite: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,7 +418,24 @@ pub struct HistoryEntry {
     pub at: i64,
     pub size: usize,
     pub state: TransferState,
+    /// The receiving device put this copy on its clipboard.
+    pub applied: bool,
     pub last_error: Option<String>,
+}
+
+/// Where this device's latest copy went.
+#[derive(Clone, Debug)]
+pub struct LastCopy {
+    pub preview: String,
+    pub at: i64,
+    pub devices: Vec<CopyDevice>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CopyDevice {
+    pub name: String,
+    pub delivered: bool,
+    pub applied: bool,
 }
 
 pub struct ConversationSummary {

@@ -11,11 +11,13 @@ use serde::{Deserialize, Serialize};
 use tokio::{net::UdpSocket, time};
 use uuid::Uuid;
 
-use crate::{Device, Store, endpoint::usable_ip, lan::DEFAULT_PORT};
+use crate::{Device, Store, endpoint::usable_ip, lan::DEFAULT_PORT, pace::Pace};
 
 const SERVICE: &str = "_n4tsuclip._tcp.local.";
 const MAGIC: &[u8] = b"N4TSUCLIP/1 ";
 const DISCOVERY_TTL: Duration = Duration::from_secs(95);
+const ANNOUNCE: Duration = Duration::from_secs(5);
+const RESTING_ANNOUNCE: Duration = Duration::from_secs(60);
 const MAX_NEARBY: usize = 120;
 const MAX_CANDIDATES: usize = 8;
 
@@ -195,6 +197,7 @@ impl Discovery {
         daemon: ServiceDaemon,
         store: Arc<Store>,
         port: u16,
+        pace: Pace,
     ) {
         let events = match daemon.browse(SERVICE) {
             Ok(events) => events,
@@ -203,12 +206,15 @@ impl Discovery {
                 return;
             }
         };
-        let mut tick = time::interval(Duration::from_secs(5));
+        let mut last = None;
         let mut previous = None;
         let mut announced = Instant::now();
         loop {
             tokio::select! {
-                _ = tick.tick() => {
+                _ = pace.wait(last, ANNOUNCE, RESTING_ANNOUNCE) => {
+                    last = Some(time::Instant::now());
+                    let seconds = if pace.resting() { RESTING_ANNOUNCE } else { ANNOUNCE }.as_secs();
+                    let _ = daemon.set_ip_check_interval(seconds as u32);
                     let Ok(device) = store.device() else { continue };
                     let addresses = self.links.lock().expect("interfaces").iter()
                         .filter(|iface| iface.address.is_ipv4() && iface.broadcast.is_some())
@@ -266,13 +272,15 @@ impl Discovery {
         socket: Arc<UdpSocket>,
         store: Arc<Store>,
         port: u16,
+        pace: Pace,
     ) {
-        let mut tick = time::interval(Duration::from_secs(5));
+        let mut last = None;
         let mut buffer = [0u8; 513];
         let mut last_reply = Instant::now() - Duration::from_secs(1);
         loop {
             tokio::select! {
-                _ = tick.tick() => {
+                _ = pace.wait(last, ANNOUNCE, RESTING_ANNOUNCE) => {
+                    last = Some(time::Instant::now());
                     let Ok(device) = store.device() else { continue };
                     let Ok(packet) = encode(device, port, Mode::Broadcast) else { continue };
                     let targets: BTreeSet<_> = self.links.lock().expect("interfaces").iter()

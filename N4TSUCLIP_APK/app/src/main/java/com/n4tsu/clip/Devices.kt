@@ -9,12 +9,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -22,6 +24,7 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -41,7 +45,12 @@ import androidx.compose.ui.unit.dp
 import org.json.JSONObject
 
 @Composable
-internal fun ClipboardPane(devices: List<JSONObject>, clips: List<JSONObject>, copy: (Long, Boolean) -> Unit) {
+internal fun ClipboardPane(
+    devices: List<JSONObject>,
+    clips: List<JSONObject>,
+    lastCopy: JSONObject? = null,
+    copy: (Long, Boolean) -> Unit,
+) {
     val sources = buildMap {
         put("all", "All sources")
         put("local", "This device")
@@ -57,6 +66,19 @@ internal fun ClipboardPane(devices: List<JSONObject>, clips: List<JSONObject>, c
             "local" -> source == "local" || source == "all"
             "incoming" -> source == "all" || source == it.optionalString("owner")
             else -> false
+        }
+    }
+    lastCopy?.let { last ->
+        Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), tonalElevation = 2.dp) {
+            Column(Modifier.padding(10.dp)) {
+                Text("Last copy", style = MaterialTheme.typography.titleMedium)
+                Text(last.getString("text"), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                for (device in last.entries("devices")) {
+                    val state = if (device.getBoolean("applied")) "on its clipboard"
+                        else if (device.getBoolean("delivered")) "received" else "waiting"
+                    Text("${device.getString("name")} · $state", style = MaterialTheme.typography.bodySmall)
+                }
+            }
         }
     }
     Text("Clipboard history", style = MaterialTheme.typography.headlineSmall)
@@ -103,6 +125,10 @@ internal fun DevicesPane(
     deleteReceivedMedia: (String) -> Unit = {},
     autoUpdate: ((Boolean) -> Unit)? = null,
     checkForUpdate: () -> Unit = {},
+    pause: (Int) -> Unit = {},
+    background: Boolean = false,
+    receiveInBackground: ((Boolean) -> Unit)? = null,
+    clips: (String, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _ -> },
     online: @Composable () -> Unit,
 ) {
     val focus = LocalFocusManager.current
@@ -186,8 +212,39 @@ internal fun DevicesPane(
         }
         item {
             Text("Clipboard sync", style = MaterialTheme.typography.titleMedium)
-            Text("New copies sync while N4TSUCLIP has focus.", style = MaterialTheme.typography.bodySmall)
-            OutlinedButton({ sync(!enabled) }, enabled = !busy) { Text(if (enabled) "Pause sync" else "Enable sync") }
+            val pausedUntil = snapshot.optLong("paused_until")
+            if (pausedUntil > 0) {
+                val minutes = maxOf(1, (pausedUntil - System.currentTimeMillis() / 1000 + 59) / 60)
+                Text("Paused for $minutes more min", style = MaterialTheme.typography.bodySmall)
+            }
+            Text(
+                if (background) "Android shows new copies only to the app in front. With N4TSUCLIP closed, select Send clipboard in its notification or in Quick Settings."
+                else "New copies sync while N4TSUCLIP is open. Send clipboard in Quick Settings also works from other apps.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton({ sync(!enabled) }, enabled = !busy) { Text(if (enabled) "Pause sync" else "Enable sync") }
+                if (enabled) {
+                    OutlinedButton({ pause(15) }, enabled = !busy) { Text("15 min") }
+                    OutlinedButton({ pause(60) }, enabled = !busy) { Text("1 hour") }
+                }
+            }
+            if (receiveInBackground != null) {
+                Row(
+                    Modifier.fillMaxWidth().toggleable(background, enabled = !busy, role = Role.Switch, onValueChange = receiveInBackground),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Background sync", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Receive copies while N4TSUCLIP is closed. Uses more battery and shows a permanent notification.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Switch(background, onCheckedChange = null, enabled = !busy)
+                }
+            }
         }
         if (loadReceivedMediaSources != null) item {
             Text("Local history", style = MaterialTheme.typography.titleMedium)
@@ -223,6 +280,17 @@ internal fun DevicesPane(
                     TextButton({ openChat(id) }) { Text("Open chat") }
                     OutlinedButton({ update(id, !send, apply) }, enabled = !busy) { Text("Send my copies · ${if (send) "On" else "Off"}") }
                     OutlinedButton({ update(id, send, !apply) }, enabled = !busy) { Text("Apply received copies · ${if (apply) "On" else "Off"}") }
+                    if (send || apply) {
+                        val text = device.optBoolean("text", true)
+                        val images = device.optBoolean("images", true)
+                        val files = device.optBoolean("files", true)
+                        Text("Copies include", style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(text, { clips(id, !text, images, files) }, { Text("Text") }, enabled = !busy)
+                            FilterChip(images, { clips(id, text, !images, files) }, { Text("Images") }, enabled = !busy)
+                            FilterChip(files, { clips(id, text, images, !files) }, { Text("Files") }, enabled = !busy)
+                        }
+                    }
                     OutlinedButton({ confirmForget = device }, enabled = !busy) { Text("Forget device") }
                 }
             }

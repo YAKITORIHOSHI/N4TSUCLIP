@@ -14,7 +14,7 @@ use eframe::egui::{
     Ui, pos2, vec2,
 };
 use n4tsuclip_core::{
-    CURRENT_VERSION, Device, Direction, Event, HistoryEntry, Item, Kind, Lan, LanStatus,
+    CURRENT_VERSION, Device, Direction, Event, HistoryEntry, Item, Kind, Lan, LanStatus, LastCopy,
     MAX_IMAGE_BYTES, Peer, RELEASES_PAGE, Release, Settings, Stats, Store, TransferState,
     decode_png, is_svg, now, parse_endpoint,
 };
@@ -23,11 +23,16 @@ use uuid::Uuid;
 mod conversations;
 mod online;
 
+pub(crate) use conversations::emoji;
+
 use crate::{
     Options,
     clipboard::{ClipboardAgent, Job},
     dashboard::{self, Metric, Window},
     desktop::{self, APP_NAME, DesktopEvent, Tray},
+    hotkey::{self, Hotkey},
+    panel::Panel,
+    paste,
     theme::{
         self, ACCENT, AMBER, CARD, GREEN, INK, Icon, LAVENDER, LINE, MUTED, NAV, PANEL, QUIET, RED,
         WELL,
@@ -167,6 +172,7 @@ struct View {
     settings: Settings,
     peers: Vec<Peer>,
     entries: Vec<HistoryEntry>,
+    last_copy: Option<LastCopy>,
     stats: Stats,
     lan: LanStatus,
 }
@@ -178,6 +184,9 @@ impl View {
             settings: store.settings()?,
             peers: store.peers()?,
             entries: store.history(378)?,
+            last_copy: store
+                .last_copy()?
+                .filter(|copy| now() - copy.at < 24 * 3600),
             stats: store.stats()?,
             lan: lan.status(),
         })
@@ -190,6 +199,12 @@ pub struct App {
     changed: mpsc::Receiver<DesktopEvent>,
     ui_events: mpsc::Sender<DesktopEvent>,
     clipboard: ClipboardAgent,
+    panel: Panel,
+    hotkey: Option<Hotkey>,
+    window_open_at: Option<Instant>,
+    shortcut_allowed: bool,
+    open_panel: bool,
+    giphy_key: String,
     tray: Option<Tray>,
     tray_issue: Option<String>,
     startup_args: Vec<String>,
@@ -234,8 +249,17 @@ impl App {
             &lan,
             ctx.clone(),
             ui_events.clone(),
-            options.directory.join("show-request"),
+            &options.directory,
         )?;
+        let panel = Panel::new(
+            ctx,
+            Arc::clone(&store),
+            &clipboard,
+            ui_events.clone(),
+            view.settings,
+            options.directory.join("gifs"),
+        );
+        let shortcut_allowed = store.shortcut_allowed()?;
         let tray = Tray::new(ui_events.clone(), ctx.clone(), view.settings.sync);
         let (tray, tray_issue) = match tray {
             Ok(tray) => (Some(tray), None),
@@ -288,6 +312,12 @@ impl App {
             changed,
             ui_events,
             clipboard,
+            panel,
+            hotkey: None,
+            window_open_at: None,
+            shortcut_allowed,
+            open_panel: options.panel,
+            giphy_key: String::new(),
             tray,
             tray_issue,
             startup_args,
@@ -381,7 +411,7 @@ impl App {
         self.report(result, "Transfer cancelled");
     }
 
-    fn update_settings(&mut self, settings: Settings) {
+    fn update_settings(&mut self, ctx: &egui::Context, settings: Settings) {
         let result = self.store.set_settings(settings);
         if result.is_ok() {
             let sync_changed = self.view.settings.sync != settings.sync;
@@ -391,7 +421,13 @@ impl App {
             {
                 updater.set_automatic(settings.auto_update);
             }
+            if self.view.settings.quick_panel != settings.quick_panel {
+                self.hotkey = settings
+                    .quick_panel
+                    .then(|| Hotkey::start(self.ui_events.clone(), ctx.clone()));
+            }
             self.view.settings = settings;
+            self.panel.set_settings(settings);
             if sync_changed && let Some(tray) = &self.tray {
                 tray.update_sync(settings.sync);
             }
@@ -402,11 +438,165 @@ impl App {
         self.report(result, "");
     }
 
-    fn toggle_sync(&mut self) {
-        self.update_settings(Settings {
-            sync: !self.view.settings.sync,
-            ..self.view.settings
+    fn toggle_sync(&mut self, ctx: &egui::Context) {
+        self.update_settings(
+            ctx,
+            Settings {
+                sync: !self.view.settings.sync,
+                paused_until: 0,
+                ..self.view.settings
+            },
+        );
+    }
+
+    /// A desktop that asks about the shortcut does so while the main window shows, not at login.
+    fn start_hotkey(&mut self, ctx: &egui::Context) {
+        const WINDOW_SETTLES: Duration = Duration::from_millis(1500);
+
+        if let Some(hotkey) = &self.hotkey {
+            if !self.shortcut_allowed && matches!(hotkey.status(), hotkey::Status::Ready(_)) {
+                self.shortcut_allowed = true;
+                let _ = self.store.set_shortcut_allowed(true);
+            } else if hotkey.status() == hotkey::Status::Declined {
+                // Asking again at every start would ignore the answer.
+                self.shortcut_allowed = false;
+                let _ = self.store.set_shortcut_allowed(false);
+                self.update_settings(
+                    ctx,
+                    Settings {
+                        quick_panel: false,
+                        ..self.view.settings
+                    },
+                );
+                self.toast(
+                    format!(
+                        "{} is off. You can turn it on in Settings.",
+                        hotkey::SHORTCUT
+                    ),
+                    false,
+                );
+            }
+            return;
+        }
+        if !self.view.settings.quick_panel {
+            return;
+        }
+        if !self.shortcut_allowed && paste::needs_permission() {
+            if self.window_state != WindowState::Open {
+                self.window_open_at = None;
+                return;
+            }
+            let shown = self
+                .window_open_at
+                .get_or_insert_with(Instant::now)
+                .elapsed();
+            if shown < WINDOW_SETTLES {
+                ctx.request_repaint_after(WINDOW_SETTLES - shown);
+                return;
+            }
+        }
+        self.hotkey = Some(Hotkey::start(self.ui_events.clone(), ctx.clone()));
+    }
+
+    fn quick_panel_card(&mut self, ui: &mut Ui) {
+        let mut settings = self.view.settings;
+        theme::card(PANEL, 14).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::title(ui, "Quick panel");
+            ui.label(theme::text(
+                "A small window with your clipboard history, emoji, GIFs, kaomoji, and symbols.",
+                13.0,
+                MUTED,
+            ));
+            let description = if cfg!(target_os = "windows") {
+                "Takes over from the Windows panel while N4TSUCLIP runs."
+            } else {
+                "Works in any app while N4TSUCLIP runs."
+            };
+            setting(
+                ui,
+                &format!("Open with {}", hotkey::SHORTCUT),
+                description,
+                &mut settings.quick_panel,
+            );
+            match self.hotkey.as_ref().map(Hotkey::status) {
+                Some(hotkey::Status::Unavailable(problem)) => {
+                    ui.label(theme::text(problem, 12.5, AMBER));
+                }
+                Some(hotkey::Status::Waiting) => {
+                    ui.label(theme::text("Waiting for your desktop to allow the shortcut", 12.5, MUTED));
+                }
+                Some(hotkey::Status::Ready(trigger)) if trigger != hotkey::SHORTCUT => {
+                    ui.label(theme::text(format!("Your desktop uses {trigger}"), 12.5, MUTED));
+                }
+                _ => {}
+            }
+            setting(
+                ui,
+                "Keep copies in the history while sync is paused",
+                "Text and images you copy are saved encrypted on this device only.",
+                &mut settings.keep_history,
+            );
+            let mut paste = settings.auto_paste.unwrap_or(!paste::needs_permission());
+            if !cfg!(target_os = "macos")
+                && setting(
+                    ui,
+                    "Paste for me",
+                    if paste::needs_permission() {
+                        "Your desktop asks once. Turn on Allow Remote Interaction there and select Share. Otherwise choices are copied."
+                    } else {
+                        "Put a choice straight into the app you are using. Otherwise it is copied."
+                    },
+                    &mut paste,
+                )
+            {
+                settings.auto_paste = Some(paste);
+            }
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [ui.available_width().min(460.0) - 125.0, 34.0],
+                    theme::field(&mut self.giphy_key, "Your own GIPHY API key (optional)")
+                        .password(true)
+                        .char_limit(64),
+                );
+                if theme::action(ui, "Save key", false).clicked() {
+                    let result = self.panel.save_key(&self.giphy_key);
+                    if result.is_ok() {
+                        self.giphy_key.clear();
+                    }
+                    self.report(result, "GIPHY key saved on this device");
+                }
+            });
         });
+        if settings != self.view.settings {
+            #[cfg(target_os = "linux")]
+            if settings.auto_paste == Some(true)
+                && self.view.settings.auto_paste != Some(true)
+                && paste::needs_permission()
+            {
+                let (store, events) = (Arc::clone(&self.store), self.ui_events.clone());
+                let ctx = ui.ctx().clone();
+                thread::spawn(move || {
+                    let result = paste::request_permission(&store);
+                    desktop::signal(&events, &ctx, DesktopEvent::PastePermission(result));
+                });
+            }
+            self.update_settings(ui.ctx(), settings);
+        }
+    }
+
+    fn pause_sync(&mut self, minutes: i64) {
+        let result = self.store.pause_sync(minutes * 60);
+        if result.is_ok() {
+            if let Some(tray) = &self.tray {
+                tray.update_sync(false);
+            }
+            self.refresh_at = Instant::now();
+        }
+        self.report(
+            result,
+            &format!("Clipboard sync paused for {minutes} minutes"),
+        );
     }
 
     fn quit(&mut self, ctx: &egui::Context) {
@@ -504,7 +694,7 @@ impl App {
             updater.check();
         }
         if settings != self.view.settings {
-            self.update_settings(settings);
+            self.update_settings(ui.ctx(), settings);
         }
         if install {
             self.install_update(ui.ctx(), false);
@@ -540,7 +730,36 @@ impl App {
                         self.dialog = Some(Dialog::Quit);
                     }
                 }
-                DesktopEvent::ToggleSync => self.toggle_sync(),
+                DesktopEvent::PauseSync(minutes) => self.pause_sync(minutes),
+                DesktopEvent::SyncResumed => {
+                    if let Some(tray) = &self.tray {
+                        tray.update_sync(true);
+                    }
+                    self.refresh_at = Instant::now();
+                    self.lan.wake_outbox();
+                    self.toast("Clipboard sync resumed", false);
+                }
+                DesktopEvent::Panel(request) => self.panel.toggle(ctx, request),
+                DesktopEvent::SettingsChanged => self.refresh_at = Instant::now(),
+                DesktopEvent::Captured => {
+                    self.panel.refresh();
+                    self.refresh_at = Instant::now();
+                }
+                #[cfg(target_os = "linux")]
+                DesktopEvent::PastePermission(result) => match result {
+                    Ok(()) => self.toast("Choices from the panel paste by themselves now", false),
+                    Err(_) => {
+                        self.update_settings(
+                            ctx,
+                            Settings {
+                                auto_paste: Some(false),
+                                ..self.view.settings
+                            },
+                        );
+                        self.toast("Pasting was not allowed. Use Ctrl+V after choosing.", true);
+                    }
+                },
+                DesktopEvent::ToggleSync => self.toggle_sync(ctx),
                 DesktopEvent::Lan(event) => self.handle_lan_event(event),
                 DesktopEvent::Online(result) => self.finish_online(result),
                 DesktopEvent::DraftImage { peer, image } => {
@@ -611,7 +830,9 @@ impl App {
                 self.toast(format!("{} received from {name}", kind.label()), false);
             }
             Event::Delivered | Event::ConversationChanged => self.conversations.dirty = true,
+            Event::Applied => {}
         }
+        self.panel.refresh();
         self.refresh_at = Instant::now();
     }
 
@@ -770,6 +991,7 @@ impl App {
         ui.add_space(9.0);
         dashboard::activity(ui, &self.view.entries, &mut self.window);
         ui.add_space(8.0);
+        self.last_copy(ui);
         ui.horizontal(|ui| {
             theme::title(ui, "Recent activity");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -801,6 +1023,42 @@ impl App {
         }
         ui.add_space(8.0);
         ui.add_enabled_ui(!self.conversations.backing_up, |ui| self.composer(ui));
+    }
+
+    /// Shows on which clipboards the latest copy arrived.
+    fn last_copy(&self, ui: &mut Ui) {
+        let Some(copy) = &self.view.last_copy else {
+            return;
+        };
+        theme::card(CARD, 9).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(theme::strong("Last copy", 13.0, INK));
+                ui.add(
+                    egui::Label::new(theme::text(
+                        format!("{} · {}", copy.preview, elapsed(copy.at)),
+                        12.0,
+                        MUTED,
+                    ))
+                    .truncate(),
+                );
+            });
+            ui.spacing_mut().interact_size.y = 18.0;
+            ui.horizontal_wrapped(|ui| {
+                for device in &copy.devices {
+                    let (state, color) = if device.applied {
+                        ("on its clipboard", GREEN)
+                    } else if device.delivered {
+                        ("received", LAVENDER)
+                    } else {
+                        ("waiting", AMBER)
+                    };
+                    theme::status(ui, &format!("{} · {state}", device.name), color);
+                    ui.add_space(6.0);
+                }
+            });
+        });
+        ui.add_space(8.0);
     }
 
     fn network_panel(&mut self, ui: &mut Ui) {
@@ -866,11 +1124,11 @@ impl App {
                         ui.label(theme::strong("Clipboard sync", 13.0, INK));
                         ui.label(theme::text(
                             if self.view.settings.sync && self.view.settings.share_all {
-                                "Sharing with all paired devices"
+                                "Sharing with all paired devices".into()
                             } else if self.view.settings.sync {
-                                "Monitoring enabled"
+                                "Monitoring enabled".into()
                             } else {
-                                "Paused"
+                                pause_label(self.view.settings.paused_until)
                             },
                             12.0,
                             if self.view.settings.sync {
@@ -883,7 +1141,25 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let mut syncing = self.view.settings.sync;
                         if theme::switch(ui, &mut syncing, "Automatic clipboard sync").changed() {
-                            self.toggle_sync();
+                            self.toggle_sync(ui.ctx());
+                        }
+                        if self.view.settings.sync {
+                            let pause = theme::icon_button(
+                                ui,
+                                Icon::History,
+                                "Pause for a while",
+                                25.0,
+                                false,
+                            );
+                            egui::Popup::menu(&pause).show(|ui| {
+                                for (label, minutes) in
+                                    [("Pause for 15 minutes", 15), ("Pause for 1 hour", 60)]
+                                {
+                                    if ui.button(label).clicked() {
+                                        self.pause_sync(minutes);
+                                    }
+                                }
+                            });
                         }
                     });
                 });
@@ -1426,6 +1702,23 @@ impl App {
                     self.lan.wake_outbox();
                 }
             });
+            if self.view.settings.share_all || peer.send_copies || peer.apply_copies {
+                ui.horizontal_wrapped(|ui| {
+                    let mut clips = peer.clips;
+                    ui.label(theme::text("Copies include", 12.0, MUTED));
+                    ui.checkbox(&mut clips.text, "Text");
+                    ui.checkbox(&mut clips.images, "Images");
+                    ui.checkbox(&mut clips.files, "Files");
+                    if clips != peer.clips {
+                        self.report(
+                            self.store.set_peer_clips(peer.device.id, clips),
+                            "Device sync settings saved",
+                        );
+                        self.refresh_at = Instant::now();
+                        self.lan.wake_outbox();
+                    }
+                });
+            }
             if let Some(error) = presence.and_then(|state| state.last_error) {
                 ui.label(theme::text(error, 11.5, QUIET));
             }
@@ -1747,7 +2040,7 @@ impl App {
             let mut settings = self.view.settings;
             setting(ui, "Automatic clipboard sync", "Monitor new copies and resume queued clipboard transfers.",
                 &mut settings.sync);
-            if setting(ui, "Share new copies with all paired devices", "Send text, images, and single files while sync is on. Skips folders and ZIP files.", &mut settings.share_all)
+            if setting(ui, "Share new copies with all paired devices", "Send every device what its card under Devices includes. Skips folders, several files at once, and ZIP files.", &mut settings.share_all)
                 && settings.share_all
             {
                 settings.sync = true;
@@ -1760,7 +2053,7 @@ impl App {
                 ui.label(theme::text("System tray unavailable", 12.0, AMBER)).on_hover_text(error);
             }
             if settings != self.view.settings {
-                self.update_settings(settings);
+                self.update_settings(ui.ctx(), settings);
             }
             let mut launch = self.autostart.unwrap_or_default();
             if setting(ui, "Start at login", "Open the background agent when you sign in.", &mut launch) {
@@ -1782,6 +2075,8 @@ impl App {
                 ui.label(theme::text("When GNOME restricts background clipboard access, focus this window before sharing. You can also paste a message or choose a PNG.", 12.5, MUTED));
             }
         });
+        ui.add_space(8.0);
+        self.quick_panel_card(ui);
         ui.add_space(8.0);
         theme::card(PANEL, 14).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2112,6 +2407,7 @@ impl App {
                         for (name, license) in [
                             ("Montserrat", include_str!("../../../src/fonts/Montserrat/OFL.txt")),
                             ("Noto Emoji · © Google LLC", include_str!("../assets/NOTO-EMOJI-LICENSE.txt")),
+                            ("Noto Sans symbols · © Google LLC and Adobe", include_str!("../assets/NOTO-EMOJI-LICENSE.txt")),
                             ("Unicode emoji data", include_str!("../../core/assets/UNICODE-LICENSE.txt")),
                         ] {
                             theme::title(ui, name);
@@ -2325,6 +2621,11 @@ impl eframe::App for App {
             }
         }
         self.process_events(ctx);
+        self.start_hotkey(ctx);
+        if std::mem::take(&mut self.open_panel) {
+            self.panel.toggle(ctx, hotkey::request());
+        }
+        self.panel.show(ctx);
         if self.window_state == WindowState::StartingInBackground {
             if self.tray.is_some() {
                 self.hide_to_tray(ctx);
@@ -2484,7 +2785,17 @@ fn activity_label(entry: &HistoryEntry) -> String {
     match entry.direction {
         Direction::Local => format!("{kind} · This device"),
         Direction::Incoming => format!("{kind} · From {}", entry.peer_name),
+        Direction::Outgoing if entry.applied => {
+            format!("{kind} · On the clipboard of {}", entry.peer_name)
+        }
         Direction::Outgoing => format!("{kind} · To {}", entry.peer_name),
+    }
+}
+
+fn pause_label(until: i64) -> String {
+    match until - now() {
+        left if until > 0 => format!("Paused for {} more min", (left.max(1) + 59) / 60),
+        _ => "Paused".into(),
     }
 }
 
@@ -2496,7 +2807,7 @@ fn check_timestamp(at: i64) -> String {
     format!("{} {hour:02}:{minute:02}:{second:02} UTC", at.date())
 }
 
-fn elapsed(at: i64) -> String {
+pub(crate) fn elapsed(at: i64) -> String {
     match now().saturating_sub(at).max(0) {
         0..=59 => "Just now".into(),
         seconds @ 60..=3599 => format!("{}m ago", seconds / 60),

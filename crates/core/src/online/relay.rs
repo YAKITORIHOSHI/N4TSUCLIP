@@ -85,8 +85,14 @@ struct Part {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Notice {
-    Item { header: Header },
-    Updates { updates: Vec<Update> },
+    Item {
+        header: Header,
+    },
+    Updates {
+        updates: Vec<Update>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        applied: Vec<Uuid>,
+    },
 }
 
 pub(super) fn pairing_key(private_key: &[u8; 32], public_key: [u8; 32]) -> Result<PairingKey> {
@@ -414,10 +420,13 @@ async fn receive_marker(
             record_received(store, events, &peer, &header, bytes)?;
             true
         }
-        Notice::Updates { updates } => {
+        Notice::Updates { updates, applied } => {
             ensure!(bytes.is_empty(), "Unexpected Online status payload");
             if store.receive_updates(&peer, &updates)? {
                 let _ = events.send(Event::ConversationChanged);
+            }
+            if store.receive_applied(from.device, &applied)? {
+                let _ = events.send(Event::Applied);
             }
             false
         }
@@ -465,6 +474,7 @@ fn record_received(
             peer: peer.device.id,
             name: peer.device.name.clone(),
             kind: header.kind,
+            clipboard: header.for_clipboard(),
         });
     }
     Ok(())
@@ -606,10 +616,11 @@ async fn publish_updates(
         return Ok(());
     };
     let updates = store.pending_updates(peer)?;
-    if updates.is_empty() {
+    let applied = store.pending_applied(peer.device.id)?;
+    if updates.is_empty() && applied.is_empty() {
         return Ok(());
     }
-    let notice = Notice::Updates { updates };
+    let notice = Notice::Updates { updates, applied };
     let hash = blake3::hash(&serde_json::to_vec(&notice)?);
     let id = Uuid::from_bytes(*hash.as_bytes().first_chunk::<16>().expect("update ID"));
     let envelope = Envelope {
@@ -621,8 +632,9 @@ async fn publish_updates(
     };
     let key = pairing_key(private, peer.public_key)?;
     publish(api, session, envelope, &key, &notice, &[]).await?;
-    if let Notice::Updates { updates } = &notice {
+    if let Notice::Updates { updates, applied } = &notice {
         store.acknowledge_updates(peer, updates)?;
+        store.acknowledge_applied(peer.device.id, applied)?;
     }
     Ok(())
 }

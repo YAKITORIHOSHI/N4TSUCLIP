@@ -24,6 +24,7 @@ use crate::{
     endpoint::{MAX_ADDRESSES, canonical_address},
     model::now,
     online::{Online, OnlineAction, OnlineReply, OnlineStatus},
+    pace::Pace,
     parse_endpoint,
     store::{Outgoing, RETAIN_CHECKS},
     wire::{CHUNK_SIZE, Channel, Header, Reply, Request},
@@ -44,6 +45,11 @@ const PRESENT_FOR: Duration = Duration::from_secs(24);
 /// One missed heartbeat is common on Wi-Fi. Two in a row need a recent sign of life.
 const MISSED_HEARTBEATS: u32 = 2;
 const RECENT: Duration = Duration::from_secs(12);
+/// A phone with its app closed. The other device calls it, so its radio wakes once a minute.
+const RESTING_HEARTBEAT: Duration = Duration::from_secs(60);
+const RESTING_PRESENT_FOR: Duration = Duration::from_secs(150);
+/// A resting device that nobody can call has to collect its items itself.
+const RESTING_PULL: Duration = Duration::from_secs(20);
 /// How often to try calling a device that so far only reaches this one.
 const REDIAL_TIME: Duration = Duration::from_secs(60);
 const MAX_TRANSFERS: usize = 4;
@@ -63,8 +69,12 @@ pub enum Event {
         peer: Uuid,
         name: String,
         kind: Kind,
+        /// The other device copied this, so it may go on the clipboard here.
+        clipboard: bool,
     },
     Delivered,
+    /// Another device put a copy from here on its clipboard.
+    Applied,
     ConversationChanged,
     ServiceError(String),
 }
@@ -97,6 +107,10 @@ struct Link {
     returned: Option<Instant>,
     answered: Option<Instant>,
     dialed: Option<Instant>,
+    /// The last heartbeat or item that the peer sent by calling this device.
+    called: Option<Instant>,
+    /// The peer saves battery and is quiet for longer.
+    resting: bool,
     misses: u32,
     last_error: Option<String>,
 }
@@ -110,6 +124,8 @@ impl Link {
             returned: None,
             answered: None,
             dialed: None,
+            called: None,
+            resting: false,
             misses: 0,
             last_error: None,
         }
@@ -118,14 +134,34 @@ impl Link {
     fn reachable(&self) -> bool {
         self.seen.is_some_and(|at| {
             let quiet = at.elapsed();
-            quiet < RECENT || quiet < PRESENT_FOR && self.misses < MISSED_HEARTBEATS
+            quiet < RECENT || quiet < self.present_for() && self.misses < MISSED_HEARTBEATS
         })
+    }
+
+    fn present_for(&self) -> Duration {
+        if self.resting {
+            RESTING_PRESENT_FOR
+        } else {
+            PRESENT_FOR
+        }
+    }
+
+    /// Whether a heartbeat to the peer is due, when `resting` tells about this device.
+    fn due(&self, resting: bool) -> bool {
+        let since = |at: Option<Instant>, wait| at.is_none_or(|at| at.elapsed() >= wait);
+        if resting {
+            since(self.called, RESTING_PRESENT_FOR)
+        } else {
+            !self.resting || since(self.answered.max(self.dialed), RESTING_HEARTBEAT)
+        }
     }
 
     /// The peer connects here, and calls to it fail. A firewall or NAT usually causes this.
     fn collects(&self) -> bool {
         self.misses >= MISSED_HEARTBEATS
-            && self.pulled.is_some_and(|at| at.elapsed() < PRESENT_FOR)
+            && self
+                .pulled
+                .is_some_and(|at| at.elapsed() < self.present_for())
             && self.dialed.is_some_and(|at| at.elapsed() < REDIAL_TIME)
     }
 }
@@ -203,6 +239,26 @@ struct Inner {
     pairing: Arc<Semaphore>,
     wake: Notify,
     conversation_wake: Notify,
+    pace: Pace,
+}
+
+/// Starts pending work at once, from any thread.
+pub struct Waker {
+    inner: Arc<Inner>,
+    online: Arc<Online>,
+}
+
+impl Waker {
+    pub fn outbox(&self) {
+        self.inner.wake.notify_one();
+        self.online.nudge();
+    }
+
+    /// Sends seen messages, reactions, and applied copies to the other devices.
+    pub fn statuses(&self) {
+        self.inner.conversation_wake.notify_one();
+        self.online.nudge();
+    }
 }
 
 pub struct Lan {
@@ -306,6 +362,7 @@ impl Lan {
             pairing: Arc::new(Semaphore::new(3)),
             wake: Notify::new(),
             conversation_wake: Notify::new(),
+            pace: Pace::new(),
         });
         if let Some(listener) = listener {
             runtime.spawn(Arc::clone(&inner).serve(listener));
@@ -316,7 +373,7 @@ impl Lan {
             runtime.spawn(Arc::clone(&inner).run_heartbeats());
         }
         runtime.spawn(Arc::clone(&inner).run_archives());
-        runtime.spawn(Arc::clone(&online).run());
+        runtime.spawn(Arc::clone(&online).run(inner.pace.clone()));
 
         let mut mdns = None;
         let mut udp = None;
@@ -327,6 +384,7 @@ impl Lan {
                         daemon.clone(),
                         Arc::clone(&inner.store),
                         port,
+                        inner.pace.clone(),
                     ));
                     mdns = Some(daemon);
                 }
@@ -347,6 +405,7 @@ impl Lan {
                         Arc::clone(&socket),
                         Arc::clone(&inner.store),
                         port,
+                        inner.pace.clone(),
                     ));
                     udp = Some(socket);
                 }
@@ -415,6 +474,16 @@ impl Lan {
         self.online.nudge();
     }
 
+    /// Saves battery while nobody looks at the app. Items still leave and arrive at once where
+    /// the other device can call this one.
+    pub fn rest(&self, resting: bool) {
+        if self.inner.pace.resting() != resting {
+            self.inner.pace.rest(resting);
+            // Tells the other devices.
+            self.inner.conversation_wake.notify_one();
+        }
+    }
+
     /// Reconnect now, for example when the device wakes up or joins another network.
     pub fn reconnect(&self) {
         self.inner.discovery.refresh();
@@ -439,6 +508,13 @@ impl Lan {
 
     pub fn online_action_blocking(&self, action: OnlineAction) -> Result<OnlineReply> {
         self.runtime.block_on(self.online.perform(action))
+    }
+
+    pub fn waker(&self) -> Waker {
+        Waker {
+            inner: Arc::clone(&self.inner),
+            online: Arc::clone(&self.online),
+        }
     }
 
     pub fn wake_conversations(&self) {
@@ -655,9 +731,12 @@ impl Inner {
                 updates,
                 removals,
                 pull,
+                applied,
+                resting,
             } => {
                 let peer = self.store.authenticate(from, &channel.remote_key)?;
                 self.heard_from(&peer, source, port, pull)?;
+                self.note_resting(peer.device.id, resting);
                 let mut changed = false;
                 if let Some(updates) = updates.as_deref().filter(|updates| !updates.is_empty()) {
                     changed |= self.store.receive_updates(&peer, updates)?;
@@ -673,11 +752,24 @@ impl Inner {
                 if changed {
                     let _ = self.events.send(Event::ConversationChanged);
                 }
+                self.note_applied(peer.device.id, &applied)?;
                 channel.send_control(&reply).await?;
                 if pull {
                     // Older devices never ask, so they always see a single reply.
                     let _ = self.offer_items(channel, &peer).await;
-                    let _ = channel.send_control(&Reply::Nothing).await;
+                    let applied = self.store.pending_applied(from)?;
+                    if !applied.is_empty() {
+                        channel
+                            .send_control(&Reply::Applied(applied.clone()))
+                            .await?;
+                        self.store.acknowledge_applied(from, &applied)?;
+                    }
+                    let end = if self.pace.resting() {
+                        Reply::Resting
+                    } else {
+                        Reply::Nothing
+                    };
+                    let _ = channel.send_control(&end).await;
                 }
                 Ok(())
             }
@@ -735,7 +827,7 @@ impl Inner {
         }
         let store = Arc::clone(&self.store);
         let peer = peer.clone();
-        let kind = header.kind;
+        let (kind, clipboard) = (header.kind, header.for_clipboard());
         let row = tokio::task::spawn_blocking({
             let peer = peer.clone();
             move || {
@@ -754,6 +846,7 @@ impl Inner {
                 peer: peer.device.id,
                 name: peer.device.name,
                 kind,
+                clipboard,
             });
         }
         Ok(())
@@ -859,7 +952,18 @@ impl Inner {
 
     /// Collects what the peer has queued for this device over an open heartbeat.
     async fn pull_items(&self, channel: &mut Channel, peer: &Peer) {
-        while let Ok(Ok(Reply::Offer(header))) = timeout(IDLE_TIME, channel.read_control()).await {
+        while let Ok(Ok(next)) = timeout(IDLE_TIME, channel.read_control()).await {
+            let header = match next {
+                Reply::Offer(header) => header,
+                Reply::Applied(ids) => {
+                    let _ = self.note_applied(peer.device.id, &ids);
+                    continue;
+                }
+                end => {
+                    self.note_resting(peer.device.id, matches!(end, Reply::Resting));
+                    break;
+                }
+            };
             let reply = match self.receive_transfer(channel, peer, header, true).await {
                 Ok(()) => Reply::Received,
                 Err(error) => Reply::Error(error.to_string()),
@@ -873,6 +977,19 @@ impl Inner {
                 break;
             }
         }
+    }
+
+    fn note_resting(&self, peer: Uuid, resting: bool) {
+        if let Some(link) = self.links.lock().expect("peer links").get_mut(&peer) {
+            link.resting = resting;
+        }
+    }
+
+    fn note_applied(&self, peer: Uuid, ids: &[Uuid]) -> Result<()> {
+        if !ids.is_empty() && self.store.receive_applied(peer, ids)? {
+            let _ = self.events.send(Event::Applied);
+        }
+        Ok(())
     }
 
     fn take_partial(&self, key: (Uuid, Uuid), header: &Header) -> Option<Vec<u8>> {
@@ -1108,25 +1225,36 @@ impl Inner {
     }
 
     async fn run_heartbeats(self: Arc<Self>) {
-        let mut interval = time::interval(HEARTBEAT);
-        interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        let mut last = None;
         let mut checked = SystemTime::now();
         loop {
-            tokio::select! {
-                _ = interval.tick() => {
+            let timed = tokio::select! {
+                _ = self.pace.wait(last, HEARTBEAT, RESTING_PULL) => {
+                    last = Some(time::Instant::now());
                     // Monotonic timers can stop during sleep, so compare the wall clock.
                     let slept = checked.elapsed().is_ok_and(|gap| gap > HEARTBEAT * 4);
                     checked = SystemTime::now();
                     if self.discovery.refresh() || slept {
                         self.network_changed();
                     }
+                    true
                 }
-                _ = self.conversation_wake.notified() => {}
-            }
+                _ = self.conversation_wake.notified() => false,
+            };
             let Ok(peers) = self.store.peers() else {
                 continue;
             };
+            let resting = self.pace.resting();
             for peer in peers.into_iter().filter(|peer| !peer.is_online_peer()) {
+                let links = self.links.lock().expect("peer links");
+                if timed
+                    && links
+                        .get(&peer.device.id)
+                        .is_some_and(|link| !link.due(resting))
+                {
+                    continue;
+                }
+                drop(links);
                 // Each peer has its own task, so one that is offline never delays the others.
                 tokio::spawn(Arc::clone(&self).heartbeat(peer));
             }
@@ -1145,9 +1273,13 @@ impl Inner {
             let (address, mut channel) = self.dial_peer(&peer, false).await?;
             let mut updates = self.store.pending_updates(&peer)?;
             let removals = self.store.pending_removals(&peer)?;
+            let applied = self.store.pending_applied(id)?;
+            // Leave space in the LAN control frame for message removals and copy reports.
             if !removals.is_empty() {
-                // Leave space in the LAN control frame for message removals.
                 updates.truncate(16);
+            }
+            if !applied.is_empty() {
+                updates.truncate(12);
             }
             channel
                 .send_control(&Request::Ping {
@@ -1156,6 +1288,8 @@ impl Inner {
                     updates: Some(updates.clone()),
                     removals: removals.clone(),
                     pull: true,
+                    applied: applied.clone(),
+                    resting: self.pace.resting(),
                 })
                 .await?;
             let reply = checked_reply(channel.read_control().await?)?;
@@ -1171,6 +1305,7 @@ impl Inner {
                 Reply::Ready => {}
                 _ => bail!("Device did not acknowledge the heartbeat"),
             }
+            self.store.acknowledge_applied(id, &applied)?;
             self.dialed(&peer, address)?;
             Ok(channel)
         })
@@ -1194,6 +1329,7 @@ impl Inner {
         for link in self.links.lock().expect("peer links").values_mut() {
             link.misses = 0;
             link.dialed = None;
+            link.called = None;
         }
         if let Err(error) = self.store.retry_connections(None) {
             let _ = self
@@ -1204,13 +1340,13 @@ impl Inner {
     }
 
     async fn run_outbox(self: Arc<Self>) {
-        let mut tick = time::interval(Duration::from_millis(650));
-        tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        let mut last = None;
         loop {
             tokio::select! {
                 _ = self.wake.notified() => {}
-                _ = tick.tick() => {}
+                _ = self.pace.wait(last, Duration::from_millis(650), RESTING_PULL) => {}
             }
+            last = Some(time::Instant::now());
             let deliveries = match self.store.due() {
                 Ok(deliveries) => deliveries,
                 Err(error) => {
@@ -1281,11 +1417,13 @@ impl Inner {
     }
 
     async fn run_archives(self: Arc<Self>) {
-        let mut tick = time::interval(Duration::from_millis(750));
-        tick.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        let mut last = None;
         let mut previous_error = None;
         loop {
-            tick.tick().await;
+            self.pace
+                .wait(last, Duration::from_millis(750), RESTING_HEARTBEAT)
+                .await;
+            last = Some(time::Instant::now());
             let store = Arc::clone(&self.store);
             let result = tokio::task::spawn_blocking(move || store.flush_archives())
                 .await
@@ -1355,8 +1493,9 @@ impl Inner {
             let link = links
                 .entry(peer.device.id)
                 .or_insert_with(|| Link::new(peer.address));
+            link.called = Some(Instant::now());
             if pull {
-                link.pulled = Some(Instant::now());
+                link.pulled = link.called;
             }
             link.answered
                 .is_some_and(|at| at.elapsed() < REDIAL_TIME && link.misses == 0)

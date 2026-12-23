@@ -17,7 +17,7 @@ use crate::{
 };
 
 pub(super) mod document;
-pub(super) mod emoji;
+pub(crate) mod emoji;
 pub(super) mod markdown;
 pub(super) mod svg;
 

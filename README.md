@@ -12,7 +12,7 @@ Windows builds are currently unsigned. SmartScreen may show an unknown-publisher
 
 Use `UBUNTU` on x64 for Linux Mint, Fedora, or Ubuntu 24.04 and 26.04 LTS. Use `UBUNTU_ARM64` on Ubuntu 24.04 LTS ARM64. Mark the downloaded file executable with `chmod +x` before launching it. The x64 release uses a glibc 2.35 baseline and the ARM64 release uses 2.39. Both use the system's desktop OpenGL libraries. The first launch registers the app in the desktop application menu. Keep the executable at its launch location or run it again after moving it.
 
-On Android 7.0 or later, download the `N4TSUCLIP-Android` APK from the release and open it on your device. Install it over an existing release to keep your profile and conversations. Open **Devices** to choose **LAN** or **Online**. On Android 17, use **Allow local network** before pairing over LAN. Clipboard sync reads new copies while the Android app has focus. [Android source and build instructions](N4TSUCLIP_APK/README.md)
+On Android 7.0 or later, download the `N4TSUCLIP-Android` APK from the release and open it on your device. Install it over an existing release to keep your profile and conversations. Open **Devices** to choose **LAN** or **Online**. On Android 17, use **Allow local network** before pairing over LAN. The Android app syncs while it is open. **Background sync** under **Devices** also receives copies while it is closed, and uses more battery. [Android source and build instructions](N4TSUCLIP_APK/README.md)
 
 To build from source, install Rust 1.92 or newer, Perl, and a native C toolchain for the bundled SQLCipher and OpenSSL build. Use the Visual Studio C++ Build Tools and a native Perl on Windows, the Xcode Command Line Tools on macOS, or a C compiler and a desktop OpenGL stack on Linux.
 
@@ -34,7 +34,7 @@ bash packaging/windows/build-msi.sh arm64
 1. Launch N4TSUCLIP on both devices. On desktop, open **Pair device**. On Android, open **Devices**.
 2. Choose **LAN** for a nearby or VPN-reachable device. Select the device or enter its address, then compare the full code and confirm on both devices. Choose **Online** for a device on another network. Sign in or create an account, then exchange Online invites privately and add each other’s device. [Online setup](docs/online.md)
 3. Open **Conversations** and select the paired device. Type a message, choose **Attach file**, or paste a copied image into the composer. Text and attachments from the same send share a message bubble on updated desktops. Select **Send** or press **Alt+Enter**. Press **Enter** for a new line. Chats render Markdown. A shared `.md` file appears formatted in its message, with the file below it. Select the file to save it. A shared SVG appears as an image. Selecting a plain-text attachment opens a preview. Select **⋮** next to a message for its timestamp, delivery status, reactions, and available actions.
-4. For automatic sync, turn on **Clipboard sync** and enable **Send my new copies** for the relevant device under **Devices**. On the receiving device, enable sync and select **Apply received copies** if you want incoming clips to replace its system clipboard. To reuse a previously shared clip, open **Clipboard history**, select its source device, and copy the item.
+4. For automatic sync, turn on **Clipboard sync** and enable **Send my new copies** for the relevant device under **Devices**. On the receiving device, enable sync and select **Apply received copies** if you want incoming clips to replace its system clipboard. To reuse a previously shared clip, open **Clipboard history**, select its source device, and copy the item. Copied images and files sync the same way and can be pasted on the receiving device. **Copies include** on each device card chooses text, images, or files for that device, in both directions. **Last copy** on the dashboard shows which devices have your latest copy on their clipboard.
 5. Enable **Start at login** in **Settings** for the per-user background agent. On desktops with a system tray, closing the window can leave the agent running. Reopen it from the tray or launch the app again.
 
 On Windows, notifications show the N4TSUCLIP icon. Click the notification or **Open N4TSUCLIP** to bring the running app's window forward.
@@ -51,9 +51,32 @@ Use **Unsent for me** to remove a message from your own conversation. **Unsent f
 
 ## Share new copies with every paired device
 
-In **Settings → Clipboard and background**, enable **Share new copies with all paired devices** on the device doing the copying. Copy text, an image, or a single file. Text and images appear in **Clipboard history** on each device. Files appear in **Conversations**, where recipients can save a copy. This mode skips folders, multiple-file selections, and files with a `.zip` extension. Manual attachments still accept any single file type.
+In **Settings → Clipboard and background**, enable **Share new copies with all paired devices** on the device doing the copying. Each device still gets only the kinds that **Copies include** allows.
 
-Pausing **Automatic clipboard sync** pauses queued clipboard transfers. Turning off **Share new copies with all paired devices** pauses transfers queued by that switch. You can cancel a queued file in its conversation.
+## Paste copied images and files
+
+Copy text, an image, or one file. Text and images appear in **Clipboard history** on each device. Files appear in **Conversations** too, where recipients can save a copy. With **Apply received copies** on, a received file can be pasted into a folder or an app. An image file arrives as both the file and its picture, so it can also be pasted into documents and chats. A device that takes images but no files gets only the picture.
+
+Folders, several files at once, and files with a `.zip` extension are skipped. Manual attachments still accept any single file type. Devices on 0.2.0 or earlier find copied files in **Conversations** only.
+
+To paste a received file, N4TSUCLIP keeps it unencrypted under `clipboard/` in its data directory. It keeps the latest three files and removes them after a day, the next time the app starts or another file arrives.
+
+**Pause for 15 minutes** and **Pause for 1 hour** in the tray menu and next to the dashboard switch turn sync back on by themselves. Copies made during a pause stay on that device. Pausing **Automatic clipboard sync** pauses queued clipboard transfers. Turning off **Share new copies with all paired devices** pauses transfers queued by that switch. You can cancel a queued file in its conversation.
+
+## Quick panel
+
+Press **Win+V** on Windows or **Super+Z** on Linux while N4TSUCLIP runs. A small window opens with six tabs: recent and favorite picks, emoji, GIFs, kaomoji, symbols, and clipboard history. Start typing to search. Use the arrow keys and **Enter** to choose, **Ctrl+Tab** or **Ctrl+1** to **Ctrl+6** to change tabs, and **Esc** to close. Right-click a pick to keep it as a favorite. Pin a copy to keep it through **Clear all**. The pin at the top keeps the window open.
+
+A choice goes straight into the app you were using. Turn off **Settings → Quick panel → Paste for me** to only copy it.
+
+- **Windows:** N4TSUCLIP answers Win+V in place of the Windows panel. Windows gets the shortcut back when you turn it off in **Settings → Quick panel** or quit the app. While an app that runs as administrator is in front, Win+V still opens the Windows panel.
+- **GNOME and KDE on Wayland:** the desktop asks once to add Super+Z. **Paste for me** starts off, because the desktop also asks before an app may press keys. The panel opens in the middle of the screen, because Wayland does not tell apps where the pointer is.
+- **X11 desktops, such as Cinnamon on Linux Mint:** the panel opens next to the pointer and needs no setup.
+- **Other desktops and macOS:** run `n4tsuclip --panel` from a keyboard shortcut of your own.
+
+The clipboard tab lists copies while sync is on. To keep copies on this device while sync is paused, select **Turn on** in that tab.
+
+GIFs come from [GIPHY](https://giphy.com), which receives your search words. Released apps include an API key that everyone shares, with an hourly limit. To use your own, create one at [developers.giphy.com](https://developers.giphy.com) and save it in **Settings → Quick panel**. It is stored in `~/.config/n4tsuclip/giphy.key` on Linux and `%APPDATA%\n4tsuclip\giphy.key` on Windows.
 
 ## Updates
 
@@ -61,7 +84,7 @@ N4TSUCLIP checks this project's latest GitHub release shortly after it starts an
 
 Turn off **Settings → Updates → Update automatically** to stop the checks. **Check for updates** still looks once when you select it. The Windows installer, the portable Windows app, and the Linux app update in place. On Android, select **Update** and allow N4TSUCLIP to install updates the first time. On macOS and for builds from source, the app links to the release page.
 
-Update from 0.1.9 or earlier by installing 0.2.0 yourself once.
+Update from 0.1.9 or earlier by installing the newest version yourself once.
 
 ## Privacy and limits
 
@@ -77,7 +100,7 @@ Automatic clipboard sync starts paused. N4TSUCLIP skips Windows clipboard privac
 
 SVG files are drawn as pixels. Their scripts never run, and links to other files or websites stay closed. Drawings and formatted documents read up to 1 MiB, and a message shows up to 96 KiB of a document.
 
-Text is capped at 1 MiB and clipboard PNGs at 20 MiB and 12 megapixels. Files are capped at 64 MiB each. Completed clipboard history retains up to 250 items or 160 MiB of payloads. The outbox holds up to 128 deliveries or 128 MiB of queued payloads. An all-device transfer counts once toward the byte limit. Conversations and their attachments are retained in the profile.
+Text is capped at 1 MiB and clipboard PNGs at 20 MiB and 12 megapixels. A larger copied image is scaled down to fit. A copied GIF arrives as its first frame. Files are capped at 64 MiB each. Completed clipboard history retains up to 250 items or 160 MiB of payloads. The outbox holds up to 128 deliveries or 128 MiB of queued payloads. An all-device transfer counts once toward the byte limit. Conversations and their attachments are retained in the profile.
 
 On GNOME Wayland, the XWayland bridge can require window focus to read copied items. Manual message entry, PNG selection, and LAN delivery remain available. See [LAN diagnostics](docs/diagnostics.md) for platform and router checks.
 
@@ -90,5 +113,9 @@ cargo test --workspace --locked
 ```
 
 Use `cargo run --locked -- --data-dir /path/to/test-profile --port 47474` to run a second profile for local testing. The app package owns desktop integration. The core package owns discovery, pairing, transport, and SQLite. [Implementation decisions](docs/decisions.md)
+
+The quick panel draws kaomoji and symbols with a small font cut from Noto Sans. To change either list, edit `crates/app/assets/kaomoji.txt` or the list in `scripts/make-panel-assets.py`, then run that script with the Noto fonts and `fonttools`.
+
+GIF search in your own builds uses `N4TSUCLIP_GIPHY_KEY` from the build environment, or the key file described above. The release workflow reads it from the repository secret with the same name.
 
 The desktop picker uses an atlas generated from [Noto Color Emoji 2.051](https://github.com/googlefonts/noto-emoji/tree/v2.051) and [Unicode Emoji 17.0 test data](https://www.unicode.org/Public/17.0.0/emoji/emoji-test.txt). To regenerate it, run `python3 scripts/make-emoji-atlas.py /path/to/NotoColorEmoji.ttf /path/to/emoji-test.txt` with Pillow built with RAQM.

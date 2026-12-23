@@ -224,7 +224,7 @@ impl LockedApp {
                 open_store(&options, &key)
             })();
             let _ = sender.send(result);
-            repaint.request_repaint();
+            repaint.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
 }

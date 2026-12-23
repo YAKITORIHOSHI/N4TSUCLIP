@@ -10,6 +10,8 @@ use eframe::egui;
 
 pub const APP_NAME: &str = "N4TSUCLIP";
 pub const APP_ID: &str = "com.natsuki.n4tsuclip";
+/// `n4tsuclip --panel` leaves this file for the running app.
+pub const PANEL_REQUEST: &str = "panel-request";
 const APP_ICON: &[u8] = include_bytes!("../assets/n4tsuclip.png");
 
 pub enum DesktopEvent {
@@ -37,14 +39,26 @@ pub enum DesktopEvent {
     },
     #[cfg(target_os = "windows")]
     NetworkProfiles(String),
+    /// The panel shortcut was pressed.
+    Panel(crate::hotkey::PanelRequest),
+    SettingsChanged,
+    /// A new copy was recorded.
+    Captured,
+    #[cfg(target_os = "linux")]
+    PastePermission(Result<()>),
     Open,
     ToggleSync,
+    /// Pauses clipboard sync for some minutes.
+    PauseSync(i64),
+    /// A timed pause ended.
+    SyncResumed,
     Quit,
 }
 
 pub fn signal(sender: &mpsc::Sender<DesktopEvent>, ctx: &egui::Context, event: DesktopEvent) {
     if sender.send(event).is_ok() {
-        ctx.request_repaint();
+        // While the quick panel draws, a plain request would only wake the panel.
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
 
@@ -61,7 +75,7 @@ pub fn start_file_picker(
         .spawn(move || {
             let path = select(dialog);
             drop(picker);
-            repaint.request_repaint();
+            repaint.request_repaint_of(egui::ViewportId::ROOT);
             finished(path);
         })?;
     Ok(closed)
@@ -134,7 +148,7 @@ pub fn read_network_profiles(sender: mpsc::Sender<DesktopEvent>, ctx: egui::Cont
     });
 }
 
-pub fn instance_lock(directory: &Path, background: bool) -> Result<Option<File>> {
+pub fn instance_lock(directory: &Path, background: bool, panel: bool) -> Result<Option<File>> {
     let mut builder = DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -154,7 +168,9 @@ pub fn instance_lock(directory: &Path, background: bool) -> Result<Option<File>>
     match lock.try_lock() {
         Ok(()) => Ok(Some(lock)),
         Err(std::fs::TryLockError::WouldBlock) => {
-            if !background {
+            if panel {
+                fs::write(directory.join(PANEL_REQUEST), b"panel")?;
+            } else if !background {
                 fs::write(directory.join("show-request"), b"show")?;
             }
             Ok(None)
@@ -451,6 +467,17 @@ mod tray {
 
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
             use ksni::menu::{MenuItem, StandardItem};
+            let pause = |(_, label, minutes): (&str, &str, i64)| {
+                StandardItem {
+                    label: label.into(),
+                    enabled: self.syncing,
+                    activate: Box::new(move |menu: &mut Self| {
+                        signal(&menu.sender, &menu.ctx, DesktopEvent::PauseSync(minutes))
+                    }),
+                    ..Default::default()
+                }
+                .into()
+            };
             vec![
                 StandardItem {
                     label: "Open N4TSUCLIP".into(),
@@ -468,6 +495,8 @@ mod tray {
                     ..Default::default()
                 }
                 .into(),
+                pause(PAUSES[0]),
+                pause(PAUSES[1]),
                 MenuItem::Separator,
                 StandardItem {
                     label: "Quit".into(),
@@ -517,6 +546,7 @@ mod tray {
     pub struct Tray {
         _icon: TrayIcon,
         toggle: MenuItem,
+        pauses: [MenuItem; 2],
     }
 
     impl Tray {
@@ -528,8 +558,16 @@ mod tray {
             let menu = Menu::new();
             let open = MenuItem::with_id("open", "Open N4TSUCLIP", true, None);
             let toggle = MenuItem::with_id("sync", sync_label(syncing), true, None);
+            let pauses = PAUSES.map(|(id, label, _)| MenuItem::with_id(id, label, syncing, None));
             let quit = MenuItem::with_id("quit", "Quit", true, None);
-            menu.append_items(&[&open, &toggle, &PredefinedMenuItem::separator(), &quit])?;
+            menu.append_items(&[
+                &open,
+                &toggle,
+                &pauses[0],
+                &pauses[1],
+                &PredefinedMenuItem::separator(),
+                &quit,
+            ])?;
             let builder = TrayIconBuilder::new()
                 .with_tooltip(APP_NAME)
                 .with_menu(Box::new(menu))
@@ -556,21 +594,34 @@ mod tray {
                     "open" => DesktopEvent::Open,
                     "sync" => DesktopEvent::ToggleSync,
                     "quit" => DesktopEvent::Quit,
-                    _ => return,
+                    id => match PAUSES.iter().find(|pause| pause.0 == id) {
+                        Some((_, _, minutes)) => DesktopEvent::PauseSync(*minutes),
+                        None => return,
+                    },
                 };
                 signal(&sender, &ctx, event);
             })));
             Ok(Self {
                 _icon: icon,
                 toggle,
+                pauses,
             })
         }
 
         pub fn update_sync(&self, syncing: bool) {
             self.toggle.set_text(sync_label(syncing));
+            for pause in &self.pauses {
+                pause.set_enabled(syncing);
+            }
         }
     }
 }
+
+/// Timed pauses in the tray menu: an ID, a label, and minutes.
+const PAUSES: [(&str, &str, i64); 2] = [
+    ("pause-15", "Pause for 15 minutes", 15),
+    ("pause-60", "Pause for 1 hour", 60),
+];
 
 fn sync_label(syncing: bool) -> &'static str {
     if syncing {
