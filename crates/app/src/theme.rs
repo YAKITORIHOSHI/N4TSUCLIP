@@ -160,6 +160,43 @@ pub fn vertical_scroll() -> egui::ScrollArea {
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
 }
 
+pub fn motion_time(ui: &Ui, seconds: f32) -> f32 {
+    if ui.style().animation_time == 0.0 {
+        0.0
+    } else {
+        seconds
+    }
+}
+
+pub fn animate_position(ui: &Ui, id: egui::Id, target: f32, seconds: f32) -> f32 {
+    let duration = motion_time(ui, seconds);
+    let position = ui.ctx().animate_value_with_time(id, target, duration);
+    if duration == 0.0 { target } else { position }
+}
+
+pub fn slide_in(ui: &Ui, id: egui::Id, page: usize, travel: egui::Vec2) -> (egui::Vec2, f32) {
+    let now = ui.input(|input| input.time);
+    let (started, direction) = ui.data_mut(|data| {
+        let motion = data.get_temp_mut_or_insert_with(id, || (page, f64::NEG_INFINITY, 0.0));
+        if page != motion.0 {
+            *motion = (page, now, if page > motion.0 { 1.0 } else { -1.0 });
+        }
+        (motion.1, motion.2)
+    });
+    let duration = motion_time(ui, 0.26);
+    if duration == 0.0 {
+        return (egui::Vec2::ZERO, 1.0);
+    }
+    let remaining = (1.0 - ((now - started) as f32 / duration)).clamp(0.0, 1.0);
+    if remaining > 0.0 {
+        ui.request_repaint();
+    }
+    (
+        travel * direction * remaining.powi(3),
+        1.0 - 0.55 * remaining.powi(2),
+    )
+}
+
 pub fn title_bar(ui: &mut Ui) {
     use egui::{Align, Layout, PointerButton, Sense, UiBuilder, ViewportCommand, pos2};
 

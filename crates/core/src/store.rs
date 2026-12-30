@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS settings (
     keep_history INTEGER NOT NULL DEFAULT 0,
     auto_paste INTEGER,
     paste_grant TEXT,
-    shortcut_allowed INTEGER NOT NULL DEFAULT 0
+    shortcut_allowed INTEGER NOT NULL DEFAULT 0,
+    reduce_motion INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO settings (singleton) VALUES (1);
 CREATE TABLE IF NOT EXISTS peers (
@@ -299,6 +300,7 @@ impl Store {
             ("settings", "auto_paste", "INTEGER"),
             ("settings", "paste_grant", "TEXT"),
             ("settings", "shortcut_allowed", "INTEGER NOT NULL DEFAULT 0"),
+            ("settings", "reduce_motion", "INTEGER NOT NULL DEFAULT 0"),
             ("activity", "pinned", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let exists: bool = connection.query_row(
@@ -422,7 +424,7 @@ impl Store {
         self.db()?.execute(
             "UPDATE settings SET sync=?1, notifications=?2, close_to_tray=?3, share_all=?4, auto_update=?5,
              quick_panel=?6, keep_history=?7, auto_paste=?8,
-             paused_until=CASE WHEN ?1 THEN 0 ELSE ?9 END WHERE singleton=1",
+             paused_until=CASE WHEN ?1 THEN 0 ELSE ?9 END, reduce_motion=?10 WHERE singleton=1",
             params![
                 settings.sync,
                 settings.notifications,
@@ -433,6 +435,7 @@ impl Store {
                 settings.keep_history,
                 settings.auto_paste,
                 settings.paused_until,
+                settings.reduce_motion,
             ],
         )?;
         Ok(())
@@ -1487,7 +1490,7 @@ enum SendMode {
 fn read_settings(db: &Connection) -> rusqlite::Result<Settings> {
     db.query_row(
         "SELECT sync, notifications, close_to_tray, share_all, auto_update,
-            quick_panel, keep_history, auto_paste, paused_until FROM settings",
+            quick_panel, keep_history, auto_paste, paused_until, reduce_motion FROM settings",
         [],
         |row| {
             Ok(Settings {
@@ -1500,6 +1503,7 @@ fn read_settings(db: &Connection) -> rusqlite::Result<Settings> {
                 keep_history: row.get(6)?,
                 auto_paste: row.get(7)?,
                 paused_until: row.get(8)?,
+                reduce_motion: row.get(9)?,
             })
         },
     )

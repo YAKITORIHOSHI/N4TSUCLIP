@@ -39,6 +39,8 @@ const SIZE: egui::Vec2 = vec2(384.0, 468.0);
 const MARGIN: f32 = 12.0;
 const CLIPS: usize = 250;
 const THUMBNAIL_HEIGHT: f32 = 84.0;
+const GIF_COLUMNS: usize = 3;
+const GIF_GAP: f32 = 6.0;
 const TITLE: &str = "N4TSUCLIP quick panel";
 const FIRST_FRAMES: u32 = 10;
 const HANDING_BACK: Duration = Duration::from_millis(600);
@@ -487,6 +489,9 @@ impl State {
         if !self.open {
             return;
         }
+        if self.settings.reduce_motion {
+            ui.style_mut().animation_time = 0.0;
+        }
         let window = ui.max_rect();
         let painter = ui.painter();
         painter.rect_filled(window, 0, PANEL);
@@ -513,8 +518,23 @@ impl State {
             window.min + vec2(MARGIN, 94.0),
             window.max - vec2(MARGIN, if footer.is_some() { 32.0 } else { 10.0 }),
         );
-        let mut content = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(self.tab));
+        let (offset, opacity) = theme::slide_in(
+            ui,
+            ui.id().with("panel-transition"),
+            self.tab as usize,
+            vec2(24.0, 0.0),
+        );
+        let mut content = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body.translate(offset))
+                .ui_stack_info(
+                    egui::UiStackInfo::new(egui::UiKind::Frame)
+                        .with_frame(egui::Frame::NONE.fill(PANEL)),
+                )
+                .id_salt(self.tab),
+        );
         content.set_clip_rect(body.expand(2.0));
+        content.multiply_opacity(opacity);
         let clicked = match self.tab {
             Tab::Recent => self.recent_tab(&mut content),
             Tab::Emoji => self.emoji_tab(&mut content),
@@ -652,21 +672,17 @@ impl State {
             response.widget_info(|| {
                 egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, tab.label())
             });
-            let color = if selected || response.hovered() {
-                INK
-            } else {
-                MUTED
-            };
+            let highlight = ui.ctx().animate_bool_with_time_and_easing(
+                response.id,
+                selected || response.hovered() || response.has_focus(),
+                theme::motion_time(ui, 0.14),
+                egui::emath::easing::quadratic_out,
+            );
+            let color = MUTED.lerp_to_gamma(INK, highlight);
             let painter = ui.painter();
-            if selected || response.hovered() {
-                painter.rect_filled(rect, 8, if selected { CARD } else { WELL });
-            }
-            if selected {
-                painter.rect_filled(
-                    Rect::from_center_size(rect.center_bottom() - vec2(0.0, 2.5), vec2(18.0, 3.0)),
-                    2,
-                    LAVENDER,
-                );
+            if highlight > 0.0 {
+                let fill = if selected { CARD } else { WELL };
+                painter.rect_filled(rect, 8, fill.gamma_multiply(highlight));
             }
             let center = rect.center() - vec2(0.0, 1.0);
             let word = |text: &str, size| {
@@ -698,6 +714,21 @@ impl State {
                 self.show_tab(tab);
             }
         }
+        let target = self.tab as usize as f32;
+        let id = ui.id().with("panel-indicator");
+        let head = theme::animate_position(ui, id, target, 0.17);
+        let tail = theme::animate_position(ui, id.with("tail"), target, 0.25);
+        ui.painter().rect_filled(
+            Rect::from_center_size(
+                pos2(
+                    row.left() + width * (0.5 + (head + tail) * 0.5),
+                    row.bottom() - 4.5,
+                ),
+                vec2(18.0 + (head - tail).abs() * width * 0.5, 3.0),
+            ),
+            2,
+            LAVENDER,
+        );
     }
 
     /// Handles keys before the search field sees them. Returns whether Enter chose something.
@@ -918,16 +949,16 @@ impl State {
         }
         let mut chosen = None;
         let gap = 4.0;
-        let width = (ui.available_width() - gap * (columns as f32 - 1.0)) / columns as f32;
-        theme::vertical_scroll()
-            .id_salt((
+        scroll(
+            ui,
+            (
                 "grid",
                 self.tab,
                 self.groups.get(&self.tab).copied(),
                 self.query.is_empty(),
-            ))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+            ),
+            |ui| {
+                let width = (ui.available_width() - gap * (columns as f32 - 1.0)) / columns as f32;
                 let rows = entries.len().div_ceil(columns);
                 let (area, _) = ui.allocate_exact_size(
                     vec2(ui.available_width(), rows as f32 * (height + gap)),
@@ -960,7 +991,8 @@ impl State {
                         chosen = Some(choice);
                     }
                 }
-            });
+            },
+        );
         chosen
     }
 
@@ -1017,66 +1049,62 @@ impl State {
             .collect();
         let gifs = self.gifs.remembered(&gif_ids);
         let mut chosen = None;
-        theme::vertical_scroll()
-            .id_salt("recent")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for (title, favorite) in [("Favorites", true), ("Recently used", false)] {
-                    let section: Vec<_> = picks
-                        .iter()
-                        .filter(|pick| pick.favorite == favorite && pick.kind != PickKind::Gif)
-                        .collect();
-                    if section.is_empty() {
-                        continue;
-                    }
-                    ui.label(theme::strong(title, 13.0, MUTED));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                        for pick in section {
-                            let width = if pick.kind == PickKind::Kaomoji {
-                                let text = ui.painter().layout_no_wrap(
-                                    pick.value.clone(),
-                                    theme::font(15.0, false),
-                                    INK,
-                                );
-                                (text.size().x + 18.0).clamp(36.0, ui.max_rect().width())
-                            } else {
-                                36.0
-                            };
-                            let (rect, _) =
-                                ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
-                            let choice = Choice::Pick {
-                                kind: pick.kind,
-                                value: pick.value.clone(),
-                                label: pick.label.clone(),
-                            };
-                            let (response, _) = self.tile(ui, rect, &pick.label, choice.clone());
-                            self.draw_pick(ui, rect, pick.kind, &pick.value, 15.0);
-                            self.favorite_menu(&response, pick.kind, &pick.value, &pick.label);
-                            if response.on_hover_text(&pick.label).clicked() {
-                                chosen = Some(choice);
-                            }
+        scroll(ui, "recent", |ui| {
+            for (title, favorite) in [("Favorites", true), ("Recently used", false)] {
+                let section: Vec<_> = picks
+                    .iter()
+                    .filter(|pick| pick.favorite == favorite && pick.kind != PickKind::Gif)
+                    .collect();
+                if section.is_empty() {
+                    continue;
+                }
+                ui.label(theme::strong(title, 13.0, MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    for pick in section {
+                        let width = if pick.kind == PickKind::Kaomoji {
+                            let text = ui.painter().layout_no_wrap(
+                                pick.value.clone(),
+                                theme::font(15.0, false),
+                                INK,
+                            );
+                            (text.size().x + 18.0).clamp(36.0, ui.max_rect().width())
+                        } else {
+                            36.0
+                        };
+                        let (rect, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+                        let choice = Choice::Pick {
+                            kind: pick.kind,
+                            value: pick.value.clone(),
+                            label: pick.label.clone(),
+                        };
+                        let (response, _) = self.tile(ui, rect, &pick.label, choice.clone());
+                        self.draw_pick(ui, rect, pick.kind, &pick.value, 15.0);
+                        self.favorite_menu(&response, pick.kind, &pick.value, &pick.label);
+                        if response.on_hover_text(&pick.label).clicked() {
+                            chosen = Some(choice);
                         }
-                    });
-                    ui.add_space(6.0);
-                }
-                if !gifs.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.label(theme::strong("GIFs", 13.0, MUTED));
-                        ui.label(theme::text("Powered By GIPHY", 11.0, QUIET));
-                    });
-                    if let Some(gif) = self.gif_tiles(ui, &gifs, 3) {
-                        chosen = Some(gif);
                     }
+                });
+                ui.add_space(6.0);
+            }
+            if !gifs.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(theme::strong("GIFs", 13.0, MUTED));
+                    ui.label(theme::text("Powered By GIPHY", 11.0, QUIET));
+                });
+                if let Some(gif) = self.gif_tiles(ui, &gifs) {
+                    chosen = Some(gif);
                 }
-                if picks.iter().any(|pick| !pick.favorite)
-                    && theme::action(ui, "Clear recent", false).clicked()
-                {
-                    let result = self.store.clear_picks();
-                    self.notice = result.err().map(|error| error.to_string());
-                    self.load();
-                }
-            });
+            }
+            if picks.iter().any(|pick| !pick.favorite)
+                && theme::action(ui, "Clear recent", false).clicked()
+            {
+                let result = self.store.clear_picks();
+                self.notice = result.err().map(|error| error.to_string());
+                self.load();
+            }
+        });
         chosen
     }
 
@@ -1110,45 +1138,42 @@ impl State {
                 message(ui, "No GIFs found", "Try another word.");
                 None
             }
-            Some(Ok(gifs)) => {
-                let mut chosen = None;
-                theme::vertical_scroll()
-                    .id_salt(("gifs", &query))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| chosen = self.gif_tiles(ui, &gifs, 2));
-                chosen
-            }
+            Some(Ok(gifs)) => scroll(ui, ("gifs", &query), |ui| self.gif_tiles(ui, &gifs)).inner,
         }
     }
 
-    /// Each GIF goes into the shortest column, which keeps GIPHY's order readable.
-    fn gif_tiles(&mut self, ui: &mut Ui, gifs: &[Gif], columns: usize) -> Option<Choice> {
-        let gap = 6.0;
-        let width = (ui.available_width() - gap * (columns as f32 - 1.0)) / columns as f32;
+    fn gif_tiles(&mut self, ui: &mut Ui, gifs: &[Gif]) -> Option<Choice> {
+        let size = gif_tile_size(ui.available_width());
         let origin = ui.cursor().min;
-        let mut heights = vec![0.0_f32; columns];
         let mut chosen = None;
         let time = ui.input(|input| input.time);
-        for gif in gifs {
-            let column = (0..columns)
-                .min_by(|&a, &b| heights[a].total_cmp(&heights[b]))
-                .unwrap_or_default();
-            let height = (width * gif.height as f32 / gif.width as f32).clamp(40.0, 260.0);
-            let rect = Rect::from_min_size(
-                origin + vec2(column as f32 * (width + gap), heights[column]),
-                vec2(width, height),
-            );
-            heights[column] += height + gap;
+        let hover_time = theme::motion_time(ui, 0.18);
+        for (index, gif) in gifs.iter().enumerate() {
+            let rect = gif_tile_rect(origin, size, index);
             let choice = Choice::Gif(gif.clone());
             let (response, selected) = self.tile(ui, rect, &gif.title, choice.clone());
             if ui.is_rect_visible(rect) {
+                let hover = ui.ctx().animate_bool_with_time_and_easing(
+                    response.id.with("gif-hover"),
+                    response.hovered(),
+                    hover_time,
+                    egui::emath::easing::quadratic_out,
+                );
                 let wait = self.gifs.preview(gif, |animation| match animation {
                     Some(animation) => {
-                        let (texture, wait) = animation.at(time);
+                        let (texture, wait) =
+                            animation.at(if hover_time > 0.0 { time } else { 0.0 });
+                        let zoom = if hover_time > 0.0 {
+                            1.0 + 0.075 * hover
+                        } else {
+                            1.0
+                        };
+                        let bounds = rect.shrink(1.0);
                         egui::Image::new((texture.id(), rect.size()))
                             .corner_radius(7)
-                            .paint_at(ui, rect.shrink(1.0));
-                        Some(wait)
+                            .uv(gif_tile_uv(texture.size_vec2(), bounds.size(), zoom))
+                            .paint_at(ui, bounds);
+                        (hover_time > 0.0).then_some(wait)
                     }
                     None => {
                         ui.painter().rect_filled(rect.shrink(1.0), 7, CARD);
@@ -1161,11 +1186,14 @@ impl State {
                     ui.ctx()
                         .request_repaint_after(Duration::from_secs_f64(wait.max(0.045)));
                 }
-                if selected || response.hovered() {
+                if selected || hover > 0.0 {
                     ui.painter().rect_stroke(
                         rect,
                         8,
-                        Stroke::new(2.0_f32, LAVENDER),
+                        Stroke::new(
+                            2.0_f32,
+                            LAVENDER.gamma_multiply(if selected { 1.0 } else { hover }),
+                        ),
                         StrokeKind::Inside,
                     );
                 }
@@ -1180,8 +1208,8 @@ impl State {
                 chosen = Some(choice);
             }
         }
-        let tallest = heights.into_iter().fold(0.0_f32, f32::max);
-        ui.allocate_space(vec2(ui.available_width(), tallest));
+        let rows = gifs.len().div_ceil(GIF_COLUMNS);
+        ui.allocate_space(vec2(ui.available_width(), rows as f32 * (size.y + GIF_GAP)));
         chosen
     }
 
@@ -1281,17 +1309,14 @@ impl State {
             return None;
         }
         let mut chosen = None;
-        theme::vertical_scroll()
-            .id_salt("clips")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                for clip in &clips {
-                    if self.clip_card(ui, clip) {
-                        chosen = Some(Choice::Clip(clip.row));
-                    }
+        scroll(ui, "clips", |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for clip in &clips {
+                if self.clip_card(ui, clip) {
+                    chosen = Some(Choice::Clip(clip.row));
                 }
-            });
+            }
+        });
         chosen
     }
 
@@ -1460,6 +1485,69 @@ impl State {
     }
 }
 
+fn scroll<R>(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    ui.scope(|ui| {
+        let animated = theme::motion_time(ui, 1.0) > 0.0;
+        ui.spacing_mut().scroll = egui::style::ScrollStyle {
+            bar_width: 10.0,
+            floating_width: if animated { 3.0 } else { 10.0 },
+            handle_min_length: 24.0,
+            active_background_opacity: 0.0,
+            active_handle_opacity: 0.0,
+            interact_background_opacity: 0.9,
+            interact_handle_opacity: 0.86,
+            fade: egui::style::ScrollFadeStyle {
+                size: 14.0,
+                strength: if animated { 0.8 } else { 0.0 },
+            },
+            ..egui::style::ScrollStyle::floating()
+        };
+        let widgets = ui.visuals().widgets.clone();
+        ui.visuals_mut().widgets.inactive.fg_stroke.color = LAVENDER;
+        ui.visuals_mut().widgets.hovered.fg_stroke.color = LAVENDER;
+        ui.visuals_mut().widgets.active.fg_stroke.color = LAVENDER;
+        egui::ScrollArea::vertical()
+            .id_salt(salt)
+            .animated(animated)
+            .content_margin(egui::Margin {
+                right: 13,
+                ..egui::Margin::ZERO
+            })
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.visuals_mut().widgets = widgets;
+                contents(ui)
+            })
+    })
+    .inner
+}
+
+fn gif_tile_size(width: f32) -> egui::Vec2 {
+    let width = (width - GIF_GAP * (GIF_COLUMNS - 1) as f32) / GIF_COLUMNS as f32;
+    vec2(width, width * 0.75)
+}
+
+fn gif_tile_rect(origin: egui::Pos2, size: egui::Vec2, index: usize) -> Rect {
+    let column = (index % GIF_COLUMNS) as f32;
+    let row = (index / GIF_COLUMNS) as f32;
+    Rect::from_min_size(
+        origin + vec2(column, row) * (size + egui::Vec2::splat(GIF_GAP)),
+        size,
+    )
+}
+
+fn gif_tile_uv(texture: egui::Vec2, tile: egui::Vec2, zoom: f32) -> Rect {
+    let ratio = (tile.x / tile.y) / (texture.x / texture.y);
+    Rect::from_center_size(
+        pos2(0.5, 0.5),
+        vec2(ratio.min(1.0), ratio.recip().min(1.0)) / zoom,
+    )
+}
+
 /// The closest tile in one direction. Rows may hold tiles of different widths.
 fn nearest(tiles: &[Rect], from: usize, direction: egui::Vec2) -> usize {
     let Some(start) = tiles.get(from) else {
@@ -1538,6 +1626,95 @@ mod tests {
         assert_eq!(nearest(&tiles, 5, vec2(0.0, 1.0)), 6);
         assert_eq!(nearest(&tiles, 0, vec2(0.0, -1.0)), 0);
         assert_eq!(nearest(&[], 4, vec2(0.0, 1.0)), 0);
+    }
+
+    #[test]
+    fn gif_rows_hold_three_tiles_and_crop_to_fit() {
+        let size = gif_tile_size(342.0);
+        let rect = |index| gif_tile_rect(pos2(0.0, 0.0), size, index);
+        assert_eq!(rect(2).right(), 342.0);
+        assert_eq!(rect(0).top(), rect(2).top());
+        assert_eq!(rect(3).left(), rect(0).left());
+        assert_eq!(rect(3).top(), rect(0).bottom() + GIF_GAP);
+
+        let wide = gif_tile_uv(vec2(240.0, 120.0), size, 1.0);
+        let tall = gif_tile_uv(vec2(120.0, 240.0), size, 1.0);
+        assert!(wide.width() < 1.0 && wide.height() == 1.0);
+        assert!(tall.width() == 1.0 && tall.height() < 1.0);
+        assert_eq!(wide.center(), pos2(0.5, 0.5));
+        assert!(wide.contains_rect(gif_tile_uv(vec2(240.0, 120.0), size, 1.1)));
+    }
+
+    #[test]
+    fn scrollbar_reveals_at_the_edge_and_keeps_wheel_scrolling() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 280.0));
+        let render = |events| {
+            let mut area = Rect::NOTHING;
+            let mut offset = 0.0;
+            let frame = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    let out = scroll(ui, "test", |ui| {
+                        ui.add_space(920.0);
+                    });
+                    area = out.inner_rect;
+                    offset = out.state.offset.y;
+                },
+            );
+            let thumb = LAVENDER.gamma_multiply(0.86);
+            let visible = frame
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == thumb));
+            (area, offset, visible)
+        };
+        let (area, _, visible) = render(vec![]);
+        assert!(!visible);
+        let middle = || egui::Event::PointerMoved(area.center());
+        assert!(!render(vec![middle()]).2);
+        let edge = egui::Event::PointerMoved(pos2(area.right() - 4.0, area.center().y));
+        assert!(render(vec![edge]).2);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -3.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        };
+        let (_, offset, visible) = render(vec![middle(), wheel]);
+        assert!(offset > 0.0 && !visible);
+    }
+
+    #[test]
+    fn tab_motion_follows_direction_and_respects_reduced_motion() {
+        let ctx = egui::Context::default();
+        let render = |page, time, reduce| {
+            let mut state = (egui::Vec2::ZERO, 1.0);
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    if reduce {
+                        ui.style_mut().animation_time = 0.0;
+                    }
+                    state = theme::slide_in(ui, ui.id(), page, vec2(24.0, 0.0));
+                },
+            );
+            state
+        };
+        assert_eq!(render(0, 0.0, false), (egui::Vec2::ZERO, 1.0));
+        let (offset, opacity) = render(1, 0.1, false);
+        assert!(offset.x > 0.0 && opacity < 1.0);
+        assert_eq!(render(1, 0.4, false), (egui::Vec2::ZERO, 1.0));
+        assert!(render(0, 0.5, false).0.x < 0.0);
+        assert_eq!(render(1, 0.6, true), (egui::Vec2::ZERO, 1.0));
     }
 
     #[test]

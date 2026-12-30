@@ -353,6 +353,7 @@ pub struct Settings {
     pub keep_history: bool,
     /// Insert a panel choice into the app in use. `None` follows the platform.
     pub auto_paste: Option<bool>,
+    pub reduce_motion: bool,
 }
 
 /// A clipboard item as the quick panel lists it, once per content.

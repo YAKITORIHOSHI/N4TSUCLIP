@@ -326,13 +326,7 @@ class MainActivity : ComponentActivity() {
                     Image(painterResource(R.drawable.n4tsuclip), null, Modifier.size(34.dp))
                     Text("N4TSUCLIP", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (tab in listOf("Chats", "Clipboard", "Devices")) {
-                        val modifier = Modifier.weight(1f)
-                        if (tab == screen) Button({}, modifier) { Text(tab) }
-                        else OutlinedButton({ screen = tab }, modifier) { Text(tab) }
-                    }
-                }
+                MobileTabs(screen) { screen = it }
                 update?.let { ready ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text("Version ${ready.version} is ready", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
@@ -342,98 +336,100 @@ class MainActivity : ComponentActivity() {
                 if (!started || error != null) {
                     Text(error ?: "Opening encrypted storage…")
                     if (!started && error != null) OutlinedButton({ restart++ }) { Text("Retry") }
-                } else when (screen) {
-                    "Chats" -> if (selected == null) {
-                        ChatList(devices, openDevices = { screen = "Devices" }, openChat = ::openChat)
-                    } else {
-                        val messages = if (snapshot.optionalString("peer") == chatPeer) snapshot.entries("messages") else emptyList()
-                        ChatPane(selected, messages, snapshot.reactions(), draft, busy, canRead,
-                            back = { peer = null; setDraft(null) },
-                            attach = { attach.launch(arrayOf("*/*")) },
-                            remove = { setDraft(null) },
-                            submit = { text, done -> runAction {
-                                val file = draft?.let { JSONObject().put("path", it.file.absolutePath).put("name", it.name) }
-                                call("send", "peer" to chatPeer, "text" to text, "attachment" to file)
-                                setDraft(null)
-                                done()
+                } else MobileTabContent(screen, selected?.getString("id"), Modifier.weight(1f)) {
+                    when (screen) {
+                        "Chats" -> if (selected == null) {
+                            ChatList(devices, openDevices = { screen = "Devices" }, openChat = ::openChat)
+                        } else {
+                            val messages = if (snapshot.optionalString("peer") == chatPeer) snapshot.entries("messages") else emptyList()
+                            ChatPane(selected, messages, snapshot.reactions(), draft, busy, canRead,
+                                back = { peer = null; setDraft(null) },
+                                attach = { attach.launch(arrayOf("*/*")) },
+                                remove = { setDraft(null) },
+                                submit = { text, done -> runAction {
+                                    val file = draft?.let { JSONObject().put("path", it.file.absolutePath).put("name", it.name) }
+                                    call("send", "peer" to chatPeer, "text" to text, "attachment" to file)
+                                    setDraft(null)
+                                    done()
+                                } },
+                                download = { row, name -> exportRow = row; export.launch(name) },
+                                copy = { row -> runAction {
+                                    if (files.copyItem(row, false) { focused && active }) notice("Copied")
+                                } },
+                                seen = { rows -> handle { call("seen", "rows" to rows) } },
+                                react = { row, emoji -> runAction { call("react", "row" to row, "emoji" to emoji) } },
+                                cancel = { row -> runAction { call("cancel", "row" to row) } },
+                                unsend = { row, forAll -> runAction { call("unsend", "row" to row, "for_all" to forAll) } },
+                                retry = { runAction { call("retry") } },
+                            )
+                        }
+                        "Clipboard" -> ClipboardPane(devices, snapshot.entries("clips"), snapshot.optJSONObject("last_copy")) { row, image ->
+                            runAction {
+                                if (files.copyItem(row, image) { focused && active }) notice("Copied")
+                            }
+                        }
+                        "Devices" -> DevicesPane(snapshot, busy, allowed, { permission.launch(LOCAL_NETWORK) },
+                            pair = { address -> runAction { call("pair", "address" to address) } },
+                            sync = { enabled -> runAction {
+                                lastClip = files.revision(revision)
+                                call("sync", "enabled" to enabled)
+                                if (enabled) askToNotify()
                             } },
-                            download = { row, name -> exportRow = row; export.launch(name) },
-                            copy = { row -> runAction {
-                                if (files.copyItem(row, false) { focused && active }) notice("Copied")
+                            pause = { minutes -> runAction { call("pause", "seconds" to minutes * 60) } },
+                            background = receiveClosed,
+                            receiveInBackground = { enabled ->
+                                background.enabled = enabled
+                                receiveClosed = enabled
+                                if (sync) askToNotify()
+                            },
+                            clips = { id, text, images, included -> runAction {
+                                call("peer_clips", "peer" to id, "text" to text, "images" to images, "files" to included)
                             } },
-                            seen = { rows -> handle { call("seen", "rows" to rows) } },
-                            react = { row, emoji -> runAction { call("react", "row" to row, "emoji" to emoji) } },
-                            cancel = { row -> runAction { call("cancel", "row" to row) } },
-                            unsend = { row, forAll -> runAction { call("unsend", "row" to row, "for_all" to forAll) } },
-                            retry = { runAction { call("retry") } },
+                            update = { id, send, apply -> runAction { call("peer_sync", "peer" to id, "send" to send, "apply" to apply) } },
+                            forget = { id -> runAction { call("forget", "peer" to id) } },
+                            copyAddress = { address -> files.copyAddress(address); notice("Address copied") },
+                            openChat = ::openChat,
+                            loadReceivedMediaSources = { loaded -> runAction {
+                                val sources = call("received_media_sources").entries("sources")
+                                if (sources.isEmpty()) notice("No received files or images are saved on this device.")
+                                else loaded(sources)
+                            } },
+                            deleteReceivedMedia = { id -> runAction {
+                                call("delete_received_media", "peer" to id)
+                                notice("Received files and images deleted")
+                            } },
+                            autoUpdate = { enabled -> runAction { call("auto_update", "enabled" to enabled) } },
+                            checkForUpdate = { runAction {
+                                update = updates.find()
+                                if (update == null) notice("You have the latest version")
+                            } },
+                            online = {
+                                OnlinePane(snapshot.optJSONObject("account"), busy, pendingOnlineAction) { command, done ->
+                                    runAction(command.getString("action")) {
+                                        val result = try {
+                                            val reply = call("online", "command" to command)
+                                            when (reply.optString("result")) {
+                                                "invite" -> {
+                                                    files.copyInvite(reply.getString("value"))
+                                                    notice("Online invite copied. Share it privately.")
+                                                }
+                                                "notice" -> notice(reply.getString("value"))
+                                                "confirm_email" -> notice("Check your email for the confirmation code.")
+                                                "reset_email_sent" -> notice("A reset code was requested for that email.")
+                                                "password_change_code_sent" -> notice("Check your email for the password change code.")
+                                            }
+                                            Result.success(reply)
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (failure: Exception) {
+                                            Result.failure(failure)
+                                        }
+                                        done(result)
+                                    }
+                                }
+                            },
                         )
                     }
-                    "Clipboard" -> ClipboardPane(devices, snapshot.entries("clips"), snapshot.optJSONObject("last_copy")) { row, image ->
-                        runAction {
-                            if (files.copyItem(row, image) { focused && active }) notice("Copied")
-                        }
-                    }
-                    "Devices" -> DevicesPane(snapshot, busy, allowed, { permission.launch(LOCAL_NETWORK) },
-                        pair = { address -> runAction { call("pair", "address" to address) } },
-                        sync = { enabled -> runAction {
-                            lastClip = files.revision(revision)
-                            call("sync", "enabled" to enabled)
-                            if (enabled) askToNotify()
-                        } },
-                        pause = { minutes -> runAction { call("pause", "seconds" to minutes * 60) } },
-                        background = receiveClosed,
-                        receiveInBackground = { enabled ->
-                            background.enabled = enabled
-                            receiveClosed = enabled
-                            if (sync) askToNotify()
-                        },
-                        clips = { id, text, images, included -> runAction {
-                            call("peer_clips", "peer" to id, "text" to text, "images" to images, "files" to included)
-                        } },
-                        update = { id, send, apply -> runAction { call("peer_sync", "peer" to id, "send" to send, "apply" to apply) } },
-                        forget = { id -> runAction { call("forget", "peer" to id) } },
-                        copyAddress = { address -> files.copyAddress(address); notice("Address copied") },
-                        openChat = ::openChat,
-                        loadReceivedMediaSources = { loaded -> runAction {
-                            val sources = call("received_media_sources").entries("sources")
-                            if (sources.isEmpty()) notice("No received files or images are saved on this device.")
-                            else loaded(sources)
-                        } },
-                        deleteReceivedMedia = { id -> runAction {
-                            call("delete_received_media", "peer" to id)
-                            notice("Received files and images deleted")
-                        } },
-                        autoUpdate = { enabled -> runAction { call("auto_update", "enabled" to enabled) } },
-                        checkForUpdate = { runAction {
-                            update = updates.find()
-                            if (update == null) notice("You have the latest version")
-                        } },
-                        online = {
-                            OnlinePane(snapshot.optJSONObject("account"), busy, pendingOnlineAction) { command, done ->
-                                runAction(command.getString("action")) {
-                                    val result = try {
-                                        val reply = call("online", "command" to command)
-                                        when (reply.optString("result")) {
-                                            "invite" -> {
-                                                files.copyInvite(reply.getString("value"))
-                                                notice("Online invite copied. Share it privately.")
-                                            }
-                                            "notice" -> notice(reply.getString("value"))
-                                            "confirm_email" -> notice("Check your email for the confirmation code.")
-                                            "reset_email_sent" -> notice("A reset code was requested for that email.")
-                                            "password_change_code_sent" -> notice("Check your email for the password change code.")
-                                        }
-                                        Result.success(reply)
-                                    } catch (cancelled: CancellationException) {
-                                        throw cancelled
-                                    } catch (failure: Exception) {
-                                        Result.failure(failure)
-                                    }
-                                    done(result)
-                                }
-                            }
-                        },
-                    )
                 }
             }
         }

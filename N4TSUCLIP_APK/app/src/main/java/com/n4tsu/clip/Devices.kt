@@ -1,5 +1,6 @@
 package com.n4tsu.clip
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -91,11 +93,12 @@ internal fun ClipboardPane(
         }
     }
     if (filtered.isEmpty()) Text("No clipboard items from this source.")
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val state = rememberLazyListState()
+    LazyColumn(Modifier.scrollFades(state), state = state, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         items(filtered, key = { it.getLong("row") }) { item ->
             val row = item.getLong("row")
             val image = item.getBoolean("image")
-            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+            Surface(Modifier.animateItem(), shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
                 Row(Modifier.fillMaxWidth().padding(10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(item.getString("text"), maxLines = 3, overflow = TextOverflow.Ellipsis)
@@ -148,8 +151,10 @@ internal fun DevicesPane(
         pair(address.trim())
     }
 
+    val state = rememberLazyListState()
     LazyColumn(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().scrollFades(state),
+        state = state,
         contentPadding = PaddingValues(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -179,7 +184,7 @@ internal fun DevicesPane(
             }
         }
         item {
-            Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), tonalElevation = 2.dp) {
+            Surface(Modifier.fillMaxWidth().animateContentSize(), shape = RoundedCornerShape(16.dp), tonalElevation = 2.dp) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (useOnline) {
                         online()
@@ -271,7 +276,7 @@ internal fun DevicesPane(
             val id = device.getString("id")
             val send = device.getBoolean("send")
             val apply = device.getBoolean("apply")
-            Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+            Surface(Modifier.animateItem(), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
                 Column(Modifier.fillMaxWidth().padding(12.dp)) {
                     Text(device.getString("name"), style = MaterialTheme.typography.titleMedium)
                     val status = if (device.optBoolean("cloud_route")) "Online relay"

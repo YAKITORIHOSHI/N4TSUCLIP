@@ -63,9 +63,10 @@ internal fun ChatList(devices: List<JSONObject>, openDevices: () -> Unit, openCh
         Text("Pair a device to start a conversation.")
         Button(openDevices) { Text("Pair a device") }
     }
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val state = rememberLazyListState()
+    LazyColumn(Modifier.scrollFades(state), state = state, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         items(devices, key = { it.getString("id") }) { device ->
-            OutlinedButton({ openChat(device.getString("id")) }, Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+            OutlinedButton({ openChat(device.getString("id")) }, Modifier.animateItem().fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
                 Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
                     Text(device.getString("name"), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(device.optionalString("preview") ?: "No messages", maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -132,11 +133,13 @@ internal fun ChatPane(
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val displayed = messages.asReversed()
         LazyColumn(
-            Modifier.weight(1f).fillMaxWidth(), state = state, reverseLayout = true,
+            Modifier.weight(1f).fillMaxWidth().scrollFades(state, reverse = true), state = state, reverseLayout = true,
             verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 4.dp),
         ) {
             items(displayed, key = { it.getLong("row") }) { message ->
-                Message(message, reactions, atlas, busy, device.optBoolean("cloud_route"), download, copy, react, cancel, unsend)
+                Message(message, reactions, atlas, busy, device.optBoolean("cloud_route"), download, copy, react, cancel, unsend,
+                    modifier = Modifier.animateItem(),
+                )
             }
         }
         Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
@@ -177,6 +180,7 @@ private fun Message(
     react: (Long, String) -> Unit,
     cancel: (Long) -> Unit,
     unsend: (Long, Boolean) -> Unit,
+    modifier: Modifier,
 ) {
     val row = message.getLong("row")
     val outgoing = message.getBoolean("outgoing")
@@ -188,7 +192,7 @@ private fun Message(
     val theirs = message.optionalString("theirs")
     var picker by remember { mutableStateOf(false) }
     var actions by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = if (outgoing) Alignment.End else Alignment.Start) {
+    Column(modifier.fillMaxWidth(), horizontalAlignment = if (outgoing) Alignment.End else Alignment.Start) {
         Surface(
             Modifier.widthIn(max = 430.dp), shape = RoundedCornerShape(16.dp),
             color = if (outgoing) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,

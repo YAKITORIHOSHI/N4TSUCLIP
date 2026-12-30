@@ -888,17 +888,24 @@ impl App {
             let at = pos2(rail.center().x, rail.top() + 112.0 + index as f32 * 54.0);
             let rect = Rect::from_center_size(at, vec2(42.0, 42.0));
             let mut item = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(label));
-            if self.page == page {
-                item.painter().rect_filled(
-                    Rect::from_center_size(pos2(rail.left() + 2.0, at.y), vec2(3.0, 28.0)),
-                    2,
-                    LAVENDER,
-                );
-            }
             if theme::icon_button(&mut item, icon, label, 42.0, self.page == page).clicked() {
                 self.open_from_ui(page, ui.ctx());
             }
         }
+        let indicator = theme::animate_position(
+            ui,
+            ui.id().with("workspace-indicator"),
+            self.page as usize as f32,
+            0.22,
+        );
+        ui.painter().rect_filled(
+            Rect::from_center_size(
+                pos2(rail.left() + 2.0, rail.top() + 112.0 + indicator * 54.0),
+                vec2(3.0, 28.0),
+            ),
+            2,
+            LAVENDER,
+        );
         let quit_rect = Rect::from_center_size(
             pos2(rail.center().x, rail.bottom() - 32.0),
             vec2(40.0, 40.0),
@@ -2032,6 +2039,15 @@ impl App {
             if let Some(hint) = &self.system_hint {
                 ui.label(theme::text(format!("System ID hint   {hint}"), 12.5, MUTED));
             }
+            let mut settings = self.view.settings;
+            if setting(
+                ui,
+                "Reduce motion",
+                "Skip page transitions and pause GIF previews.",
+                &mut settings.reduce_motion,
+            ) {
+                self.update_settings(ui.ctx(), settings);
+            }
         });
         ui.add_space(8.0);
         theme::card(CARD, 14).show(ui, |ui| {
@@ -2504,6 +2520,9 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show_inside(ui, |ui| {
+                if self.view.settings.reduce_motion {
+                    ui.style_mut().animation_time = 0.0;
+                }
                 let screen = ui.max_rect();
                 let painter = ui.painter();
                 theme::canvas(
@@ -2569,12 +2588,19 @@ impl App {
                     pos2(rail.right() + 20.0, board.top() + 14.0),
                     board.max - vec2(20.0, 13.0),
                 );
+                let (offset, opacity) = theme::slide_in(
+                    ui,
+                    ui.id().with("workspace-transition"),
+                    self.page as usize,
+                    vec2(0.0, 26.0),
+                );
                 let mut content_ui = ui.new_child(
                     egui::UiBuilder::new()
-                        .max_rect(content)
+                        .max_rect(content.translate(offset))
                         .id_salt("workspace"),
                 );
                 content_ui.set_clip_rect(board.shrink(1.0));
+                content_ui.multiply_opacity(opacity);
                 self.header(&mut content_ui);
                 content_ui.add_space(11.0);
                 let space = content_ui.available_size();
