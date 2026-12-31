@@ -19,10 +19,12 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            download: UBUNTU
+            download: Linux-amd64
+            deb_arch: amd64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            download: UBUNTU_ARM64
+            download: Linux-arm64
+            deb_arch: arm64
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             download: WINDOWS.exe
@@ -43,14 +45,20 @@ jobs:
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - run: cargo test --release --workspace --locked --target ${{ matrix.target }}
       - if: runner.os == 'Linux'
-        run: cp target/${{ matrix.target }}/release/n4tsuclip ${{ matrix.download }}
+        run: |
+          executable=target/${{ matrix.target }}/release/n4tsuclip
+          bash packaging/linux/build-deb.sh ${{ matrix.deb_arch }} "$executable" dist
+          package=(dist/*.deb)
+          test "$(dpkg-deb --field "${package[0]}" Architecture)" = "${{ matrix.deb_arch }}"
+          sudo apt-get install -y "./${package[0]}"
+          test "$(/usr/bin/n4tsuclip --version)" = "$("$executable" --version)"
       - if: runner.os == 'Windows'
         shell: pwsh
         run: Copy-Item target/${{ matrix.target }}/release/n4tsuclip.exe ${{ matrix.download }}
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.download }}
-          path: ${{ matrix.download }}
+          path: ${{ runner.os == 'Linux' && 'dist/*.deb' || matrix.download }}
           if-no-files-found: error
 
   installers:

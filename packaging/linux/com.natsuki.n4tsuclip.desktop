@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=N4TSUCLIP
+Comment=Sync clipboards, conversations, and files across devices
+Exec=/usr/bin/n4tsuclip
+Icon=com.natsuki.n4tsuclip
+StartupWMClass=com.natsuki.n4tsuclip
+Terminal=false
+Categories=Utility;

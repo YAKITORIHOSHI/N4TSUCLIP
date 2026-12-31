@@ -25,9 +25,14 @@ const IDLE: Duration = Duration::from_secs(45);
 pub struct Release {
     pub version: String,
     pub notes: String,
+    assets: Vec<Asset>,
 }
 
 impl Release {
+    pub fn has_asset(&self, name: &str) -> bool {
+        self.assets.iter().any(|asset| asset.name == name)
+    }
+
     /// The file this platform installs from, following the names used by every release.
     pub fn android_package(&self) -> String {
         format!("N4TSUCLIP-Android-{}.apk", self.version)
@@ -70,7 +75,7 @@ struct Latest {
     assets: Vec<Asset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 struct Asset {
     name: String,
 }
@@ -159,6 +164,7 @@ impl Source {
         Ok(Some(Release {
             version,
             notes: latest.body.unwrap_or_default().chars().take(6000).collect(),
+            assets: latest.assets,
         }))
     }
 
@@ -369,6 +375,8 @@ mod tests {
         let base = serve(Arc::clone(&files))?;
         let source = Source::rehearsal(&base)?;
         let release = block_on(source.check("2.9.9"))?.context("missing update")?;
+        assert!(release.has_asset(CHECKSUMS));
+        assert!(!release.has_asset("MISSING"));
         assert_eq!(
             (release.version.as_str(), release.notes.as_str()),
             ("2.10.0", "Notes")

@@ -64,7 +64,7 @@ The app reads the latest release of this repository over HTTPS and accepts a fil
 
 A running program cannot be replaced safely on Windows. The app therefore starts a copy of itself and quits. The copy waits for the profile lock, installs, removes the package, and opens the app again. It runs the Windows Installer for installed copies and replaces the file for portable ones. A portable file must report the new version before it replaces the old one. Android installs through its package installer and only accepts an APK with the same signing key.
 
-Release files keep the names that the updater expects: `UBUNTU`, `UBUNTU_ARM64`, `WINDOWS.exe`, `WINDOWS_ARM64.exe`, `N4TSUCLIP-Setup-<version>-x64.msi`, `N4TSUCLIP-Setup-<version>-arm64.msi`, and `N4TSUCLIP-Android-<version>.apk`. Tags use `v<version>`.
+Release tags use `v<version>`. The updater uses `WINDOWS.exe`, `WINDOWS_ARM64.exe`, `N4TSUCLIP-Setup-<version>-x64.msi`, `N4TSUCLIP-Setup-<version>-arm64.msi`, and `N4TSUCLIP-Android-<version>.apk` for in-app installs. Linux packages use `n4tsuclip_<version>_amd64.deb` and `n4tsuclip_<version>_arm64.deb`. The package manager owns the executable under `/usr/bin`, so the app links to the release page for updates.
 
 ## DEC-009 · Images on every clipboard
 

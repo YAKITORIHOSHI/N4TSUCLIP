@@ -674,7 +674,7 @@ impl App {
             setting(
                 ui,
                 "Update automatically",
-                "Download new versions from GitHub and install them while the window is closed to the tray.",
+                "Check GitHub for new releases while the N4TSUCLIP window is open or the app runs in the system tray.",
                 &mut settings.auto_update,
             );
             match &state {

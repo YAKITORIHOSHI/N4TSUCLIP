@@ -10,6 +10,8 @@ use eframe::egui;
 
 pub const APP_NAME: &str = "N4TSUCLIP";
 pub const APP_ID: &str = "com.natsuki.n4tsuclip";
+#[cfg(target_os = "linux")]
+pub const PACKAGED_EXECUTABLE: &str = "/usr/bin/n4tsuclip";
 /// `n4tsuclip --panel` leaves this file for the running app.
 pub const PANEL_REQUEST: &str = "panel-request";
 const APP_ICON: &[u8] = include_bytes!("../assets/n4tsuclip.png");
@@ -208,12 +210,21 @@ pub fn register_launcher() -> Result<()> {
     let directories = directories::BaseDirs::new().context("Locate the XDG data directory")?;
     let data = directories.data_dir();
     let launcher = data.join("applications").join(format!("{APP_ID}.desktop"));
+    let executable = std::env::current_exe()?;
+    let packaged = executable == Path::new(PACKAGED_EXECUTABLE);
     const MANAGED: &str = "X-N4TSUCLIP-Managed=true";
     match fs::read_to_string(&launcher) {
         Ok(existing) if !existing.lines().any(|line| line == MANAGED) => return Ok(()),
+        // The old per-user launcher would hide the package's system launcher.
+        Ok(_) if packaged => {
+            return fs::remove_file(&launcher).context("Remove the portable launcher");
+        }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
+    }
+    if packaged {
+        return Ok(());
     }
 
     let icon = data
@@ -225,7 +236,6 @@ pub fn register_launcher() -> Result<()> {
         .replace('\\', r"\\")
         .replace('\n', r"\n")
         .replace('\r', r"\r");
-    let executable = std::env::current_exe()?;
     let command = autostart::quote_argument(
         executable
             .to_str()

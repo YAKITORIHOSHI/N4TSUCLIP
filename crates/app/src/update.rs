@@ -202,6 +202,9 @@ impl Worker {
             },
             None => return Ok(State::Available(release)),
         };
+        if !release.has_asset(&name) {
+            return Ok(State::Available(release));
+        }
         let mut shown = Instant::now();
         let package = download_update(&release, &name, &self.folder, |size, total| {
             if shown.elapsed() > Duration::from_millis(250) {
@@ -223,6 +226,10 @@ impl Worker {
 }
 
 fn install_kind(executable: &Path) -> Option<Kind> {
+    #[cfg(target_os = "linux")]
+    if executable == Path::new(desktop::PACKAGED_EXECUTABLE) {
+        return None;
+    }
     let folder = executable.parent()?;
     // Cargo keeps its own files next to a development build.
     if folder.join("deps").is_dir() && folder.join("incremental").is_dir() {
@@ -413,5 +420,11 @@ mod tests {
         }
         assert_eq!(install_kind(&folder.path().join("n4tsuclip")), None);
         Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn debian_packages_use_the_download_page_for_updates() {
+        assert_eq!(install_kind(Path::new(desktop::PACKAGED_EXECUTABLE)), None);
     }
 }

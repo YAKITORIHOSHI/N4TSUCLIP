@@ -10,7 +10,7 @@ On Windows 10 or 11 x64, run the installer ending in `-x64.msi`. On Windows 11 A
 
 Windows builds are currently unsigned. SmartScreen may show an unknown-publisher or reputation warning. The release includes `SHA256SUMS` for checking downloaded files with `Get-FileHash`. [Microsoft’s SmartScreen guidance](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
 
-Use `UBUNTU` on x64 for Linux Mint, Fedora, or Ubuntu 24.04 and 26.04 LTS. Use `UBUNTU_ARM64` on Ubuntu 24.04 LTS ARM64. Mark the downloaded file executable with `chmod +x` before launching it. The x64 release uses a glibc 2.35 baseline and the ARM64 release uses 2.39. Both use the system's desktop OpenGL libraries. The first launch registers the app in the desktop application menu. Keep the executable at its launch location or run it again after moving it.
+On Ubuntu and Linux Mint, download the Linux package ending in `_amd64.deb` for x64 or `_arm64.deb` for ARM64. Open the downloaded file in your package installer, or run `sudo apt install ./n4tsuclip_0.3.2_amd64.deb` from the download directory using the filename you downloaded. Then open **N4TSUCLIP** from your applications menu. The release builds target Ubuntu 22.04 or newer on amd64 and 24.04 or newer on ARM64.
 
 On Android 7.0 or later, download the `N4TSUCLIP-Android` APK from the release and open it on your device. Install it over an existing release to keep your profile and conversations. Open **Devices** to choose **LAN** or **Online**. On Android 17, use **Allow local network** before pairing over LAN. The Android app syncs while it is open. **Background sync** under **Devices** also receives copies while it is closed, and uses more battery. [Android source and build instructions](N4TSUCLIP_APK/README.md)
 
@@ -28,6 +28,8 @@ Build the Windows installers with `wixl` 0.106 and `msitools` after placing the 
 bash packaging/windows/build-msi.sh x64
 bash packaging/windows/build-msi.sh arm64
 ```
+
+To package a native Linux release build, use `bash packaging/linux/build-deb.sh amd64 target/release/n4tsuclip dist`. Pass `arm64` for a native ARM64 build.
 
 ## Connect two devices
 
@@ -82,7 +84,9 @@ GIFs come from [GIPHY](https://giphy.com), which receives your search words. Rel
 
 N4TSUCLIP checks this project's latest GitHub release shortly after it starts and every six hours. It downloads the file for your system and compares it with the release's `SHA256SUMS`. **Update to …** then appears at the top of the window. Selecting it closes the app, installs the new version, opens it again, and deletes the downloaded file. While the window is closed to the tray, a ready update installs itself after a minute. Profiles that need a passphrase wait for you to start the update.
 
-Turn off **Settings → Updates → Update automatically** to stop the checks. **Check for updates** still looks once when you select it. The Windows installer, the portable Windows app, and the Linux app update in place. On Android, select **Update** and allow N4TSUCLIP to install updates the first time. On macOS and for builds from source, the app links to the release page.
+Turn off **Settings → Updates → Update automatically** to stop the checks. **Check for updates** still looks once when you select it. The Windows installer and portable Windows app update in place. On Android, select **Update** and allow N4TSUCLIP to install updates the first time. Linux packages, macOS, and builds from source link to the release page. Install a newer `.deb` over the current package to update it.
+
+If you previously ran `UBUNTU` or `UBUNTU_ARM64`, quit that copy, install the `.deb`, then run `/usr/bin/n4tsuclip` once to switch the application menu to the packaged copy.
 
 Update from 0.1.9 or earlier by installing the newest version yourself once.
 
