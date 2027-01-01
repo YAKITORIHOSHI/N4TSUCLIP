@@ -41,6 +41,8 @@ const POLL_EVERY: Duration =
 const RECEIVED_FOLDER: &str = "clipboard";
 const RECEIVED_FILES: usize = 3;
 const RECEIVED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long the path of a received file can still come in as text.
+const ECHO_FOR: Duration = Duration::from_secs(10);
 #[cfg(target_os = "linux")]
 const GNOME_FILES: &str = "x-special/gnome-copied-files";
 
@@ -353,9 +355,13 @@ trait ClipboardBackend {
     fn sequence(&self) -> Option<u64>;
     fn sensitive(&self) -> Result<bool>;
     fn read(&self) -> Result<Snapshot>;
+    /// The text that goes with any kind of copy, such as the path of a file.
+    fn current_text(&self) -> Option<String>;
     /// Returns what the clipboard now holds.
     fn write(&self, item: &Item) -> Result<Written>;
     fn write_gif(&self, path: &Path, page: &str) -> Result<()>;
+    /// Puts a file on the clipboard that is already in the folder for received files.
+    fn put_back(&self, path: &Path) -> Result<()>;
 }
 
 struct Written {
@@ -446,10 +452,11 @@ impl SystemClipboard {
         let other = |format: &str, text: String| {
             ClipboardContent::Other(format.to_owned(), text.into_bytes())
         };
+        // Without the path as text. A clipboard that is shared with a virtual machine passes only
+        // that on, and it would replace the copied file there.
         let mut contents = vec![
             other("text/uri-list", format!("{url}\r\n")),
             other(GNOME_FILES, format!("copy\n{url}")),
-            ClipboardContent::Text(path.to_string_lossy().into_owned()),
         ];
         if let Some(picture) = picture {
             contents.push(ClipboardContent::Other(
@@ -718,6 +725,27 @@ impl ClipboardBackend for SystemClipboard {
         Ok(snapshot)
     }
 
+    fn current_text(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        let text = self.formats().ok()?.iter().any(|format| {
+            if self.x11.is_some() {
+                format == "UTF8_STRING"
+            } else {
+                format.starts_with("text/plain")
+            }
+        });
+        #[cfg(not(target_os = "linux"))]
+        let text = self.clipboard.has(ContentFormat::Text);
+        text.then(|| self.text().ok()).flatten()
+    }
+
+    fn put_back(&self, path: &Path) -> Result<()> {
+        let picture = is_picture_file(path)
+            .then(|| read_picture_file(path).and_then(|bytes| decode_picture(&bytes)))
+            .and_then(Result::ok);
+        self.set_file(path, picture)
+    }
+
     fn write(&self, item: &Item) -> Result<Written> {
         match item.kind() {
             Kind::Text | Kind::Message | Kind::Chat => {
@@ -813,6 +841,21 @@ fn parse_file_selection(selection: &str, gnome: bool) -> Selection {
         Some(path) => Selection::File(path),
         None => Selection::Other,
     }
+}
+
+/// Whether a text is the full path of a file with the same name, on any system.
+fn names_file(text: &str, path: &Path) -> bool {
+    let text = text.trim_end_matches(['\r', '\n']);
+    let full = text.starts_with(['/', '\\']) || text.as_bytes().get(1..3) == Some(b":\\");
+    full && !text.contains('\n')
+        && text.rsplit(['/', '\\']).next().is_some_and(|name| {
+            path.file_name()
+                .is_some_and(|file| file == local_name(name).as_str())
+        })
+}
+
+fn same_text(left: &str, right: &str) -> bool {
+    left == right || left.lines().eq(right.lines())
 }
 
 fn is_shareable_file(path: &Path) -> bool {
@@ -958,6 +1001,8 @@ struct Watcher<B> {
     /// How the last copied picture looks as sent. A shared clipboard, like the one of a virtual
     /// machine, can hand it back.
     last_sent: Option<Digest>,
+    /// The latest received file and when it went on the clipboard.
+    last_file: Option<(PathBuf, Instant)>,
     last_issue: Option<String>,
 }
 
@@ -970,6 +1015,7 @@ impl<B: ClipboardBackend> Watcher<B> {
             last_seen: None,
             last_bytes: None,
             last_sent: None,
+            last_file: None,
             last_issue: None,
         }
     }
@@ -1041,6 +1087,15 @@ impl<B: ClipboardBackend> Watcher<B> {
             self.last_bytes = bytes;
             return Ok(());
         }
+        if let Some(Copied::Text(text)) = &copied
+            && let Some(path) = self.echoed_file(text)
+        {
+            // Once is enough. A program that insists on the text gets its way.
+            self.last_file = None;
+            backend.put_back(&path)?;
+            self.last_sequence = backend.sequence();
+            return Ok(());
+        }
         self.remember(value, bytes);
         let (Some(copied), Some(backend)) = (copied.filter(|_| watching), &self.backend) else {
             return Ok(());
@@ -1103,6 +1158,14 @@ impl<B: ClipboardBackend> Watcher<B> {
         Ok(())
     }
 
+    /// The received file that a text only names. A clipboard that is shared with a virtual machine
+    /// hands a copied file on as its path, right before or after the file itself arrives.
+    fn echoed_file(&self, text: &str) -> Option<PathBuf> {
+        let (path, at) = self.last_file.as_ref()?;
+        let held = matches!(&self.last_seen, Some(ClipboardValue::File(seen)) if seen == path);
+        (held && at.elapsed() < ECHO_FOR && names_file(text, path)).then(|| path.clone())
+    }
+
     fn remember(&mut self, value: Option<ClipboardValue>, bytes: Option<Digest>) {
         self.last_seen = value;
         self.last_bytes = bytes;
@@ -1141,6 +1204,10 @@ impl<B: ClipboardBackend> Watcher<B> {
             picture,
         } = written?;
         self.last_sequence = backend.sequence();
+        self.last_file = match &value {
+            ClipboardValue::File(path) => Some((path.clone(), Instant::now())),
+            _ => None,
+        };
         self.remember(Some(value), bytes);
         self.last_sent = picture;
         Ok(())
@@ -1179,7 +1246,21 @@ impl<B: ClipboardBackend> Watcher<B> {
     /// Puts a received copy on the clipboard when the settings allow it.
     fn apply(&mut self, store: &Store, row: i64, peer: Uuid, kind: Kind) -> Result<bool> {
         if store.applies(peer, kind)? {
-            self.write(&store.item(row)?)?;
+            let item = store.item(row)?;
+            if kind == Kind::Text {
+                let text = std::str::from_utf8(item.data())?;
+                if self.echoed_file(text).is_some() {
+                    return Ok(false);
+                }
+                // The other device can share this clipboard and send back what was copied here.
+                // Writing that again would leave only the text of a copied file or web page.
+                let here = self.backend.as_ref().and_then(B::current_text);
+                if here.is_some_and(|here| same_text(&here, text)) {
+                    store.mark_applied(row)?;
+                    return Ok(true);
+                }
+            }
+            self.write(&item)?;
         } else if kind == Kind::File && store.applies(peer, Kind::Image)? {
             // This device takes pictures but no files.
             let file = store.item(row)?;
@@ -1267,6 +1348,8 @@ mod tests {
         Text(String),
         Picture(DynamicImage),
         PictureFile(PathBuf),
+        /// A file together with the text that a file manager adds.
+        File(PathBuf, String),
     }
 
     impl Fake {
@@ -1294,6 +1377,7 @@ mod tests {
                 None => Snapshot::Empty,
                 Some(Held::Text(text)) => Snapshot::Text(text),
                 Some(Held::PictureFile(path)) => Snapshot::PictureFile(path),
+                Some(Held::File(path, _)) => Snapshot::File(path),
                 #[cfg(not(target_os = "linux"))]
                 Some(Held::Picture(image)) => Snapshot::Picture(Picture::Decoded(image)),
                 #[cfg(target_os = "linux")]
@@ -1305,7 +1389,37 @@ mod tests {
             })
         }
 
+        fn current_text(&self) -> Option<String> {
+            match self.held.borrow().as_ref()? {
+                Held::Text(text) | Held::File(_, text) => Some(text.clone()),
+                _ => None,
+            }
+        }
+
+        fn put_back(&self, path: &Path) -> Result<()> {
+            self.copy(Held::File(path.to_owned(), String::new()));
+            Ok(())
+        }
+
         fn write(&self, item: &Item) -> Result<Written> {
+            if let Some(name) = item.file_name() {
+                let path = Path::new("/received").join(name);
+                self.put_back(&path)?;
+                return Ok(Written {
+                    value: ClipboardValue::File(path),
+                    bytes: None,
+                    picture: None,
+                });
+            }
+            if item.kind() == Kind::Text {
+                let text = std::str::from_utf8(item.data())?;
+                self.copy(Held::Text(text.to_owned()));
+                return Ok(Written {
+                    value: ClipboardValue::Text(item.digest()),
+                    bytes: None,
+                    picture: None,
+                });
+            }
             let image = decode_png(item.data())?;
             let value = ClipboardValue::Picture(picture_digest(&image));
             self.copy(Held::Picture(image));
@@ -1414,6 +1528,54 @@ mod tests {
         assert_eq!(copy(&mut state, &store, Held::Text("between".into()))?, 2);
         assert_eq!(copy(&mut state, &store, Held::Picture(large))?, 3);
         Ok(())
+    }
+
+    #[test]
+    fn a_received_file_is_not_replaced_by_its_path() -> Result<()> {
+        let (_root, store, mut state) = watcher()?;
+        let on_clipboard = |state: &Watcher<Fake>| {
+            let held = state.backend.as_ref().unwrap().held.borrow().clone();
+            matches!(held, Some(Held::File(path, _)) if path == Path::new("/received/my notes.pdf"))
+        };
+        // A virtual machine's clipboard gives the path first, then the file arrives.
+        let path = "/home/me/my notes.pdf";
+        copy(&mut state, &store, Held::Text(path.into()))?;
+        state.write(&Item::file("my notes.pdf", vec![1, 2, 3])?)?;
+        assert!(state.echoed_file(path).is_some());
+        assert!(state.echoed_file("/home/me/other.pdf").is_none());
+        assert!(state.echoed_file("my notes.pdf").is_none());
+        // The path comes again, and the file goes back without another copy going out.
+        let before = store.history(50)?.len();
+        assert_eq!(copy(&mut state, &store, Held::Text(path.into()))?, before);
+        assert!(on_clipboard(&state));
+        // Only once, so a path that someone copies on purpose stays.
+        assert_eq!(
+            copy(&mut state, &store, Held::Text(path.into()))?,
+            before + 1
+        );
+        assert!(!on_clipboard(&state));
+        Ok(())
+    }
+
+    #[test]
+    fn paths_from_any_system_name_a_file() {
+        let file = Path::new("folder").join("report.docx");
+        for text in [
+            "/home/me/report.docx",
+            "C:\\Users\\me\\report.docx\r\n",
+            "\\\\server\\share\\report.docx",
+        ] {
+            assert!(names_file(text, &file), "{text}");
+        }
+        for text in [
+            "report.docx",
+            "/a/report.docx\n/b/report.docx",
+            "/a/report.doc",
+        ] {
+            assert!(!names_file(text, &file), "{text}");
+        }
+        assert!(same_text("/a/b.txt\n/a/c.txt", "/a/b.txt\r\n/a/c.txt"));
+        assert!(!same_text("a", "a b"));
     }
 
     #[cfg(target_os = "linux")]

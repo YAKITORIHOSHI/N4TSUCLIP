@@ -84,6 +84,8 @@ Clipboards re-encode images, so the app compares pixels to recognize an image it
 
 A copied file travels as a conversation file with a `clipboard` mark in its header. Version 0.2.0 ignores the mark and shows the file in Conversations, so no version check is needed. The receiver writes the file to its data directory, because clipboards hold paths and not contents. Files in that directory are never shared again. An image file goes only once to a device that takes files, and that device makes the picture for its clipboard itself.
 
+A clipboard that two paired devices share in another way, as between VirtualBox and its guest, passes a copied file on as its path in text. The other device sees a new text copy and sends it back. Since 0.3.3 a received text is not written when the clipboard already offers the same text, because that would drop the file or the formatting next to it. A text that is the full path of the file received within the last ten seconds is skipped too, and the file goes back on the clipboard once if the path replaced it. On Linux a received file no longer carries its path as text, because the shared clipboard would pass that on and replace the copied file on the sending device.
+
 The choice of text, images, and files is stored for each peer and applies in both directions. It also filters copies that already wait in the outbox. A receiver reports applied copies in its next heartbeat, or at the end of a pull when it cannot open a connection. Online devices use the encrypted status message. Older versions ignore both.
 
 ## DEC-011 · Android in the background
