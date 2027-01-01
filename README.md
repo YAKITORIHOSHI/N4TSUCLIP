@@ -2,6 +2,27 @@
 
 N4TSUCLIP syncs clipboards, private conversations, and files between desktop and Android devices over LAN, VPN, or an encrypted Online relay.
 
+## Screenshots
+
+### Desktop
+
+[![Conversations on Linux showing a shared SVG, replies, and a reaction](docs/images/v0.3.2/desktop-conversations.png)](docs/images/v0.3.2/desktop-conversations.png)
+
+### Quick panel
+
+<p>
+  <a href="docs/images/v0.3.2/quick-panel-gifs.png"><img src="docs/images/v0.3.2/quick-panel-gifs.png" width="360" alt="Quick panel with three columns of GIF previews and a visible scrollbar"></a>
+  <a href="docs/images/v0.3.2/quick-panel-clipboard.png"><img src="docs/images/v0.3.2/quick-panel-clipboard.png" width="360" alt="Quick panel with recent clipboard copies and pin controls"></a>
+</p>
+
+### Android
+
+<p>
+  <a href="docs/images/v0.3.2/android-chats.png"><img src="docs/images/v0.3.2/android-chats.png" width="232" alt="Android Chats showing a shared SVG and replies over LAN"></a>
+  <a href="docs/images/v0.3.2/android-clipboard.png"><img src="docs/images/v0.3.2/android-clipboard.png" width="232" alt="Android Clipboard showing text copied from a paired desktop"></a>
+  <a href="docs/images/v0.3.2/android-devices.png"><img src="docs/images/v0.3.2/android-devices.png" width="232" alt="Android Devices showing the paired desktop and clipboard content filters"></a>
+</p>
+
 ## Run
 
 Get the installer and portable executables from [the latest GitHub release](https://github.com/YAKITORIHOSHI/N4TSUCLIP/releases/latest).
@@ -10,7 +31,13 @@ On Windows 10 or 11 x64, run the installer ending in `-x64.msi`. On Windows 11 A
 
 Windows builds are currently unsigned. SmartScreen may show an unknown-publisher or reputation warning. The release includes `SHA256SUMS` for checking downloaded files with `Get-FileHash`. [Microsoft’s SmartScreen guidance](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)
 
-On Ubuntu and Linux Mint, download the Linux package ending in `_amd64.deb` for x64 or `_arm64.deb` for ARM64. Open the downloaded file in your package installer, or run `sudo apt install ./n4tsuclip_0.3.2_amd64.deb` from the download directory using the filename you downloaded. Then open **N4TSUCLIP** from your applications menu. The release builds target Ubuntu 22.04 or newer on amd64 and 24.04 or newer on ARM64.
+On Ubuntu and Linux Mint, download the Linux package ending in `_amd64.deb` for x64 or `_arm64.deb` for ARM64. Open the downloaded file in your package installer, or install it from the download directory:
+
+```sh
+sudo apt install ./n4tsuclip_*_amd64.deb
+```
+
+Then open **N4TSUCLIP** from your applications menu. The release builds target Ubuntu 22.04 or newer on amd64 and 24.04 or newer on ARM64.
 
 On Android 7.0 or later, download the `N4TSUCLIP-Android` APK from the release and open it on your device. Install it over an existing release to keep your profile and conversations. Open **Devices** to choose **LAN** or **Online**. On Android 17, use **Allow local network** before pairing over LAN. The Android app syncs while it is open. **Background sync** under **Devices** also receives copies while it is closed, and uses more battery. [Android source and build instructions](N4TSUCLIP_APK/README.md)
 
@@ -59,6 +86,8 @@ In **Settings → Clipboard and background**, enable **Share new copies with all
 
 Copy text, an image, or one file. Text and images appear in **Clipboard history** on each device. Files appear in **Conversations** too, where recipients can save a copy. With **Apply received copies** on, a received file can be pasted into a folder or an app. An image file arrives as both the file and its picture, so it can also be pasted into documents and chats. A device that takes images but no files gets only the picture.
 
+VirtualBox and remote desktop programs that share the clipboard pass a copied file on as its path in plain text. N4TSUCLIP keeps the file on the clipboard when that path comes back. Update both devices to 0.3.3 or later for this.
+
 Folders, several files at once, and files with a `.zip` extension are skipped. Manual attachments still accept any single file type. Devices on 0.2.0 or earlier find copied files in **Conversations** only.
 
 To paste a received file, N4TSUCLIP keeps it unencrypted under `clipboard/` in its data directory. It keeps the latest three files and removes them after a day, the next time the app starts or another file arrives.
@@ -86,7 +115,7 @@ N4TSUCLIP checks this project's latest GitHub release shortly after it starts an
 
 Turn off **Settings → Updates → Update automatically** to stop the checks. **Check for updates** still looks once when you select it. The Windows installer and portable Windows app update in place. On Android, select **Update** and allow N4TSUCLIP to install updates the first time. Linux packages, macOS, and builds from source link to the release page. Install a newer `.deb` over the current package to update it.
 
-If you previously ran `UBUNTU` or `UBUNTU_ARM64`, quit that copy, install the `.deb`, then run `/usr/bin/n4tsuclip` once to switch the application menu to the packaged copy.
+If you previously ran `UBUNTU` or `UBUNTU_ARM64`, quit that copy, install the `.deb`, then run `/usr/bin/n4tsuclip` once to switch the application menu to the packaged copy. If the old copy started at login, switch **Start at login** off and back on in the packaged app.
 
 Update from 0.1.9 or earlier by installing the newest version yourself once.
 
